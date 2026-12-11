@@ -14,6 +14,7 @@
 
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
 #include <cstring>
 #include <new>
@@ -22,6 +23,8 @@
 #include <vector>
 #include <atomic>
 #include <utility>
+#include <type_traits>
+#include <algorithm>
 
 #if defined(__linux__)
 #include <time.h>
@@ -50,6 +53,10 @@
 // Cross-Platform NUMA & Memory Management Helpers
 // ----------------------------------------------------------------------------
 #if defined(_WIN32)
+// Suppress legacy min/max macros from <windows.h> to prevent polluting caller TUs
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
 #include <windows.h>
 #elif defined(__linux__)
 #include <unistd.h>
@@ -125,8 +132,7 @@ constexpr size_t CACHE_LINE_MASK = CACHE_LINE_SIZE - 1;
 #define CPU_PAUSE() ((void)0)
 #endif
 
-#if defined(_MSC_VER) || defined(_WIN32)
-#include <windows.h>
+#if defined(_WIN32)
 inline void OsYield() noexcept
 {
     SwitchToThread();
@@ -174,8 +180,11 @@ inline void OsYield() noexcept
 // ----------------------------------------------------------------------------
 struct AdaptiveSpinPolicy
 {
-    // Industry standard sweet-spot for user-mode spinlocks.
-    static constexpr uint32_t PURE_SPIN_LIMIT = 4000;
+    // Calibrated for modern x86_64 (where PAUSE is ~44-140 cycles / ~15-45ns)
+    // and ARM64 ISB latency: 512 pauses (~7-15 microseconds) absorbs brief
+    // multi-thread contention bursts without premature OS yields, while yielding
+    // ~8x sooner than 4000 pauses if a lock holder is preempted by the scheduler.
+    static constexpr uint32_t PURE_SPIN_LIMIT = 512;
 
     static inline void SpinWait(_Inout_ uint64_t& SpinPhase) noexcept
     {
@@ -194,7 +203,7 @@ struct AdaptiveSpinPolicy
             // In a virtualized environment, this causes Pause Loop Exiting (PLE) VM-Exit storms.
             // We force a hard deschedule via nanosleep to guarantee the hypervisor 
             // switches to the preempted vCPU that holds the lock.
-            struct timespec ts = { 0, 500 }; // Sleep for 500 nanoseconds
+            struct timespec ts = { 0, 500 }; // Minimum sleep request (note: kernel timer_slack_ns may extend this)
             nanosleep(&ts, nullptr);
 #else
             // Windows SwitchToThread() strictly relinquishes the time slice.
@@ -235,10 +244,10 @@ struct ExponentialBackoffPolicy
     // This prevents the thread from being "blind" to a lock release for too long.    
     static constexpr uint32_t MAX_BACKOFF_PAUSES = 8;
 
-    // Track TOTAL PAUSES rather than total iterations. This explicitly matches
-    // the industry-standard 4000 total pause limit of the AdaptiveSpinPolicy,
-    // guaranteeing we yield to the OS at the exact same time to prevent starvation.
-    static constexpr uint32_t YIELD_THRESHOLD_PAUSES = 4000;
+    // Track TOTAL PAUSES rather than total iterations. Matches the 512-pause
+    // threshold of AdaptiveSpinPolicy (~7-15 microseconds on modern x86_64),
+    // absorbing short contention bursts while yielding promptly under preemption.
+    static constexpr uint32_t YIELD_THRESHOLD_PAUSES = 512;
 
     static inline void SpinWait(_Inout_ uint64_t& SpinState) noexcept
     {
@@ -296,14 +305,15 @@ struct ExponentialBackoffPolicy
 //
 // Architecture:
 // Designed specifically for microscopic critical sections. It implements 
-// the TTAS pattern to mitigate MESI protocol bus floods ("Cache Line Bouncing") 
-// on multi-socket / multi-core systems while the lock is held.
+// the TTAS pattern—even on initial entry—to mitigate MESI protocol bus
+// floods ("Cache Line Bouncing") on multi-socket / multi-core systems 
+// while the lock is held.
 // 
-// Instead of repeatedly executing expensive atomic exchange instructions, 
-// waiting threads spin locally on a relaxed memory read. This keeps the 
-// underlying cache line in a Shared (Read-Only) state within the L1 cache.
-// Note: While this drastically reduces continuous interconnect traffic, 
-// releasing the lock may still trigger a burst of Read-For-Ownership 
+// Checking with a relaxed load before executing exchange() guarantees that
+// arriving threads never steal ownership (RFO invalidation) of an already-held
+// lock line away from the lock holder, keeping the line in Shared state in L1
+// until unlock(). Note: While this drastically reduces continuous interconnect
+// traffic, releasing the lock may still trigger a burst of Read-For-Ownership 
 // requests from waiting threads.
 // 
 // The hardware back-off strategy (e.g., yielding to the OS vs. executing 
@@ -318,23 +328,36 @@ private:
 public:
     inline void lock() noexcept
     {
+        // FAST PATH (Strict TTAS): Check with a relaxed read before exchange()
+        // so arriving threads never issue an RFO (LOCK XCHG) on an already-held
+        // lock line and stall the current lock holder's upcoming unlock().
+        if (!m_IsLocked.load(std::memory_order_relaxed) &&
+            !m_IsLocked.exchange(true, std::memory_order_acquire)) [[likely]]
+        {
+            return;
+        }
+
+        // SLOW PATH: Contended lock acquisition
         uint64_t spinPhase = 0;
 
         while (true)
         {
-            // Spin on relaxed read (L1 cache)
+            // Spin on relaxed read (L1 cache, Shared state)
             while (m_IsLocked.load(std::memory_order_relaxed))
             {
                 TSpinPolicy::SpinWait(spinPhase);
             }
 
             // exchange() is extremely fast on x86/ARM for bools
-            if (!m_IsLocked.exchange(true, std::memory_order_acquire))
+            if (!m_IsLocked.exchange(true, std::memory_order_acquire)) [[likely]]
             {
                 return;
             }
 
-            CPU_PAUSE();
+            // Lost the acquisition race to another waking thread: advance the
+            // backoff policy so exponential backoff and yield limits engage
+            // even under rapid lock handoff collisions.
+            TSpinPolicy::SpinWait(spinPhase);
         }
     }
 
@@ -558,8 +581,10 @@ enum class AddAction
 // - Sharded Partitioning: The table is divided into multiple independent shards 
 //   based on logical processor count to minimize global lock contention.
 // 
-// - Flat Arrays (Mega-Block): Nodes and Buckets are pre-allocated in unified, 
-//   contiguous arrays. Linked lists (LRU and Hash Collision chains) utilize 
+// - Flat Arrays (Per-NUMA-Node Mega-Blocks): Nodes and Buckets are pre-allocated
+//   in one contiguous Mega-Block per active NUMA node and sliced per shard.
+//   This eliminates VMA/VAD explosion and OS page-rounding waste while enabling
+//   Transparent Huge Pages. Linked lists (LRU and Hash Collision chains) utilize
 //   32-bit array indices instead of 64-bit pointers. This halves the per-node 
 //   memory footprint, drastically reduces heap/pool fragmentation, and 
 //   maximizes L1/L2/TLB cache locality.
@@ -574,7 +599,8 @@ enum class AddAction
 //   single object release to maintain foreground I/O responsiveness.
 // 
 // - Lazy LRU Promotion: Uses a Generation counter to probabilistically age 
-//   items, skipping expensive exclusive lock upgrades for "hot" cache hits.
+//   items, skipping redundant LRU pointer mutations and cache-line dirtying 
+//   for recently promoted "hot" cache hits.
 // 
 // - Watermark Eviction: Trim uses ActiveCount to bypass healthy shards in O(1).
 // 
@@ -582,8 +608,10 @@ enum class AddAction
 //   to evenly distribute memory controller load and maximize bus bandwidth.
 // 
 // Requirement:
-// - TValue must implement thread-safe AddRef()/Release() semantics (e.g., 
-//   atomic reference counting).
+// - TValue must implement thread-safe noexcept AddRef()/Release() semantics
+//   (e.g., atomic reference counting).
+// - TKey copy construction, destruction, equality comparison, and
+//   THasher::ComputeHash() must be noexcept.
 // ----------------------------------------------------------------------------
 template <typename TKey,
           typename TValue,
@@ -592,11 +620,20 @@ template <typename TKey,
           typename TSpinWaitPolicy = AdaptiveSpinPolicy>
 class LruHashTable
 {
-    // Enforce that TValue destructor is noexcept
+    // Enforce that TKey copy construction and destruction are strictly noexcept
     static_assert(std::is_nothrow_copy_constructible<TKey>::value,
         "TKey must be completely noexcept copy constructible to prevent node leaks during Add()");
 
-    static_assert(std::is_nothrow_destructible<TKey>::value, "TKey must be completely noexcept destructible to prevent node leaks during Add()");
+    static_assert(std::is_nothrow_destructible<TKey>::value,
+        "TKey must be completely noexcept destructible to prevent node leaks during Add()");
+
+    // Enforce that hashing and key equality are strictly noexcept to prevent
+    // reserved-node leaks in Add() and unexpected std::terminate() in Lookup()
+    static_assert(noexcept(THasher::ComputeHash(std::declval<const TKey&>())),
+        "THasher::ComputeHash() MUST be declared noexcept to guarantee exception safety in Lookup(), Add(), and Remove()");
+
+    static_assert(noexcept(std::declval<const TKey&>() == std::declval<const TKey&>()),
+        "TKey::operator== MUST be declared noexcept to prevent node leaks during Add() and termination in Lookup()");
 
     // Enforce that AddRef is strictly noexcept
     static_assert(noexcept(std::declval<TValue*>()->AddRef()),
@@ -606,6 +643,35 @@ class LruHashTable
     static_assert(noexcept(std::declval<TValue*>()->Release()),
         "TValue::Release() MUST be declared noexcept to prevent permanent capacity leaks during node eviction");
 
+    // Enforce that TAllocator::Free is strictly noexcept for Cleanup() safety
+    static_assert(noexcept(TAllocator::Free(std::declval<void*>(), std::declval<size_t>())),
+        "TAllocator::Free() MUST be declared noexcept to prevent termination during Cleanup()");
+
+private:
+    // ------------------------------------------------------------------------
+    // LruNodeLayout (Compile-Time Size/Alignment Probe)
+    // Mirrors the exact member types and order of LruNode without over-alignment
+    // so NODE_ALIGN can be computed at compile time:
+    // - Nodes <= 64 bytes (and alignof(TKey) <= 64) align to 64 bytes to prevent
+    //   split cache-line loads on x86_64 while packing 2 nodes per 128-byte line
+    //   on Apple Silicon.
+    // - Larger or over-aligned nodes fall back to natural alignment to avoid
+    //   wasting padding on multi-line nodes.
+    // ------------------------------------------------------------------------
+    struct LruNodeLayout
+    {
+        uint64_t                Hash;                     // Cached key hash
+        uint32_t                HashNext;                 // Hash chain or free-list next index
+        uint32_t                LruPrev;                  // Previous (more recent) LRU index
+        alignas(TKey) std::byte KeyStorage[sizeof(TKey)]; // Raw aligned storage for TKey
+        TValue*                 Value;                    // Intrusive ref-counted value pointer
+        uint64_t                LastPromoted;             // Generation stamp at last MRU promotion
+        uint32_t                LruNext;                  // Next (less recent) LRU index
+    };
+
+    static constexpr size_t NODE_ALIGN =
+        (sizeof(LruNodeLayout) <= 64 && alignof(TKey) <= 64) ? 64 : alignof(LruNodeLayout);
+
 public:
     static constexpr uint32_t INVALID_INDEX = 0xFFFFFFFF;
 
@@ -613,8 +679,14 @@ public:
     // Intrusive Hash/LRU Node
     // Contains both the collision chain pointers and the doubly-linked 
     // LRU list pointers using 32-bit array indices inside the Mega-Block.
+    //
+    // TKey is stored in raw aligned byte storage and accessed via std::launder
+    // so LruNode remains trivially constructible/destructible and strictly
+    // compliant with C++20 object-lifetime rules across repeated in-place
+    // key destruction and placement-new reconstruction (even for TKey types
+    // containing const or reference members).
     // ------------------------------------------------------------------------
-    struct alignas(CACHE_LINE_SIZE) LruNode
+    struct alignas(NODE_ALIGN) LruNode
     {
         // --------------------------------------------------------------------
         // 1. HOT PATH: Hash Traversal
@@ -630,18 +702,28 @@ public:
         // Kept as high as possible so it remains in the same dynamic cache 
         // line as the hash variables above.
         // --------------------------------------------------------------------
-        TKey     Key;          // Hash table key (Starts exactly at 16-byte boundary)
+        alignas(TKey) std::byte KeyStorage[sizeof(TKey)]; // Raw aligned storage for TKey (Starts at 16-byte boundary for alignof(TKey) <= 16)
 
         // --------------------------------------------------------------------
         // 3. COLDER PATH: Payload & Eviction Meta
         // Accessed only upon a definitive hash/key match or during eviction.
         // --------------------------------------------------------------------
         TValue* Value;         // Raw pointer to intrusive ref-counted object. 
-        // Design decision: Raw pointer is used instead of 
-        // std::shared_ptr to minimize footprint and improve 
-        // cache locality.
+                               // Design decision: Raw pointer is used instead of 
+                               // std::shared_ptr to minimize footprint and improve 
+                               // cache locality.
         uint64_t LastPromoted; // Tracks the "age" relative to Shard::Generation
         uint32_t LruNext;      // Index-based linked list (Less Recently Used)
+
+        [[nodiscard]] inline TKey& GetKey() noexcept
+        {
+            return *std::launder(reinterpret_cast<TKey*>(KeyStorage));
+        }
+
+        [[nodiscard]] inline const TKey& GetKey() const noexcept
+        {
+            return *std::launder(reinterpret_cast<const TKey*>(KeyStorage));
+        }
     };
 
     // ------------------------------------------------------------------------
@@ -664,8 +746,8 @@ public:
         alignas(CACHE_LINE_SIZE) LruNode* Nodes;                    // Flat array segment of pre-allocated nodes
         uint32_t*                         Buckets;                  // Array segment of hash bucket heads
 
-        void*                             RawMemoryBlock;           // Base pointer for allocator deallocation
-        size_t                            AllocationSize;           // Exact size allocated on the node
+        void*                             RawMemoryBlock;           // Base pointer for allocator deallocation (owned by first shard per NUMA node)
+        size_t                            AllocationSize;           // Exact size allocated on the node (non-zero only on node-owner shard)
 
         uint32_t                          BucketMask;               // Bitwise mask used to route a hash to a specific bucket index efficiently
         uint32_t                          Capacity;                 // Maximum number of active LruNodes this specific shard can hold
@@ -680,9 +762,12 @@ public:
         uint64_t                          Generation;               // Incremented on every MRU push
         uint64_t                          ThresholdAge;             // Precomputed promotion age limit
 
-        // CACHE LINE 3: Active Count
-        // Mutated independently, lock-free statistical reads
-        alignas(CACHE_LINE_SIZE) std::atomic<uint32_t> ActiveCount;  // Tracks live items to enable O(1) capacity checks
+        // CACHE LINE 3: Active Count & Telemetry/Maintenance Atomics
+        // Mutated independently, lock-free statistical reads.
+        // TrimCursor is stored in Shard[0]'s unused padding here to keep
+        // LruHashTable at 16 bytes and avoid false sharing with m_Shards/m_ShardCount.
+        alignas(CACHE_LINE_SIZE) std::atomic<uint32_t> ActiveCount{ 0 }; // Tracks live items to enable O(1) capacity checks
+        std::atomic<uint32_t>                          TrimCursor{ 0 };  // Rotating shard cursor used by bounded Trim() on Shard[0]
     };
 
 private:
@@ -759,7 +844,9 @@ private:
             uint64_t lh = static_cast<uint64_t>(al) * bh;
             uint64_t hh = static_cast<uint64_t>(ah) * bh;
 
-            uint64_t cross = (ll >> 32) + hl + lh;
+            // Mask hl and lh to their low 32 bits before summing cross so their
+            // upper halves are not double-counted in upper and cross cannot overflow.
+            uint64_t cross = (ll >> 32) + static_cast<uint32_t>(hl) + static_cast<uint32_t>(lh);
             uint64_t upper = (hl >> 32) + (lh >> 32) + (cross >> 32) + hh;
             uint64_t lower = (cross << 32) | static_cast<uint32_t>(ll);
 
@@ -936,9 +1023,12 @@ public:
     // ------------------------------------------------------------------------
     // Initialize
     // Calculates power-of-2 shard counts based on logical processors to 
-    // prevent lock contention. Allocates the Mega-Block flat arrays
-    // via the custom allocator and initializes the free list. Ensures absolute 
-    // CACHE_LINE_SIZE alignment for buckets and precomputes thresholds.
+    // prevent lock contention. Allocates one contiguous Mega-Block per active
+    // NUMA node via the custom allocator (eliminating VMA/VAD explosion and
+    // page-rounding waste while preserving high shard dispersion), slices
+    // aligned bucket/node segments per shard, and initializes the free lists.
+    // Ensures absolute alignment for both CACHE_LINE_SIZE and alignof(LruNode),
+    // and precomputes promotion thresholds.
     // ------------------------------------------------------------------------
     [[nodiscard]]
     bool Initialize(_In_ const size_t TotalEntries,
@@ -966,17 +1056,20 @@ public:
             numProcs = 4;
         }
 
-        // Aggressive dispersion for massive core counts
-        uint32_t targetShards = numProcs * 32;
+        // Aggressive dispersion for massive core counts and skewed/Zipfian traffic.
+        // Because all shards on a NUMA node share a single contiguous Mega-Block,
+        // high shard counts incur zero extra OS VMAs/VADs or page-rounding waste.
+        constexpr uint32_t MAX_SHARDS = 4096;
+        uint32_t targetShards = (numProcs > (MAX_SHARDS / 32)) ? MAX_SHARDS : (numProcs * 32);
 
         // To prevent premature evictions due to imperfect hash distribution 
         // (hash clustering), a shard needs enough capacity to absorb variance.
         // 64 items is the minimum safe floor to absorb statistical clustering.
-        uint32_t minItemsPerShard = 64;
+        constexpr uint32_t minItemsPerShard = 64;
 
         // Calculate the maximum number of shards we can support
-        size_t rawMaxShards = TotalEntries / minItemsPerShard;
-        uint32_t maxShardsForCapacity = (rawMaxShards > UINT32_MAX) ? UINT32_MAX : static_cast<uint32_t>(rawMaxShards);
+        size_t   rawMaxShards         = TotalEntries / minItemsPerShard;
+        uint32_t maxShardsForCapacity = (rawMaxShards > MAX_SHARDS) ? MAX_SHARDS : static_cast<uint32_t>(rawMaxShards);
 
         // Absolute fallback for tiny tables (e.g., TotalEntries < 64)
         // This forces tiny tables into a single shard, completely preventing 
@@ -994,27 +1087,24 @@ public:
 
         m_ShardCount = 1;
 
-        // We round DOWN to the nearest power of 2 here 
+        // We round DOWN to the nearest power of 2 here (targetShards <= MAX_SHARDS)
         while ((m_ShardCount << 1) <= targetShards)
         {
             m_ShardCount <<= 1;
         }
 
-        // Enforce the modern hardware ceiling
-        if (m_ShardCount > 4096)
-        {
-            m_ShardCount = 4096;
-        }
-
-        // Get the valid NUMA nodes
-        const std::vector<uint32_t>& validNumaNodes = TAllocator::GetValidNodes();
-        uint32_t primaryNode = validNumaNodes.empty() ? 0 : validNumaNodes[0];
-
-        // Any exception thrown by TAllocator (e.g., std::bad_alloc) will be 
-        // caught, memory will be cleanly rolled back, and the function will 
-        // return false without crashing the process
+        // Any exception thrown by TAllocator (including GetValidNodes() or Allocate(),
+        // e.g., std::bad_alloc) will be caught, memory will be cleanly rolled back,
+        // and the function will return false without crashing the process.
         try
         {
+            // Get the valid NUMA nodes (guarded against an empty vector from custom allocators)
+            const std::vector<uint32_t>& validNumaNodes = TAllocator::GetValidNodes();
+            static constexpr uint32_t    kFallbackNode  = 0;
+            const uint32_t*              nodeList       = validNumaNodes.empty() ? &kFallbackNode : validNumaNodes.data();
+            const uint32_t               numValidNodes  = validNumaNodes.empty() ? 1u : static_cast<uint32_t>(validNumaNodes.size());
+            const uint32_t               primaryNode    = nodeList[0];
+
             // Allocate the Shards block on a first NUMA node.
             // Check if the allocator already returned CACHE_LINE_SIZE-aligned memory;
             // only oversize and reallocate if a custom allocator returned an unaligned pointer.
@@ -1048,14 +1138,20 @@ public:
                 m_Shards  = reinterpret_cast<Shard*>(uShardPtr);
             }
 
-            // Explicitly construct the Shards via placement new and zero the 
-            // RawMemoryBlock pointers immediately to make Cleanup() safe in the event of 
-            // a partial allocation failure.
+            // Explicitly construct the Shards via placement new and initialize all
+            // ownership pointers and list heads immediately to make Cleanup() safe
+            // in the event of a partial allocation failure.
             for (uint32_t i = 0; i < m_ShardCount; ++i)
             {
                 new (&m_Shards[i]) Shard();
+                m_Shards[i].Nodes          = nullptr;
+                m_Shards[i].Buckets        = nullptr;
                 m_Shards[i].RawMemoryBlock = nullptr;
+                m_Shards[i].AllocationSize = 0;
                 m_Shards[i].RawShardsBlock = nullptr;
+                m_Shards[i].LruHead        = INVALID_INDEX;
+                m_Shards[i].LruTail        = INVALID_INDEX;
+                m_Shards[i].FreeHead       = INVALID_INDEX;
             }
 
             m_Shards[0].RawShardsBlock = rawShardsBlock;
@@ -1084,18 +1180,23 @@ public:
                 bucketCountPerShard <<= 1;
             }
 
+            // Enforce the stricter of CACHE_LINE_SIZE and alignof(LruNode) so both
+            // cache-line alignment and over-aligned TKey requirements are satisfied.
+            constexpr size_t blockAlign     = (alignof(LruNode) > CACHE_LINE_SIZE) ? alignof(LruNode) : CACHE_LINE_SIZE;
+            constexpr size_t blockAlignMask = blockAlign - 1;
+
             // Guard against 32-bit size_t multiplication and addition overflows
-            if (bucketCountPerShard > (SIZE_MAX - CACHE_LINE_SIZE) / sizeof(uint32_t)) [[unlikely]]
+            if (bucketCountPerShard > (SIZE_MAX - blockAlign) / sizeof(uint32_t)) [[unlikely]]
             {
                 Cleanup();
                 return false;
             }
 
-            // Calculate bucket size and pad it to the nearest dynamic cache boundary for relative alignment
+            // Calculate bucket size and pad it to blockAlign for relative alignment of Nodes
             size_t bucketBytesPerShard = sizeof(uint32_t) * static_cast<size_t>(bucketCountPerShard);
-            bucketBytesPerShard = (bucketBytesPerShard + CACHE_LINE_MASK) & ~(size_t)CACHE_LINE_MASK;
+            bucketBytesPerShard = (bucketBytesPerShard + blockAlignMask) & ~blockAlignMask;
 
-            if (capacityPerShard > (SIZE_MAX - bucketBytesPerShard - CACHE_LINE_SIZE) / sizeof(LruNode)) [[unlikely]]
+            if (capacityPerShard > (SIZE_MAX - bucketBytesPerShard - blockAlign) / sizeof(LruNode)) [[unlikely]]
             {
                 Cleanup();
                 return false;
@@ -1103,11 +1204,17 @@ public:
 
             size_t nodeBytesPerShard = sizeof(LruNode) * static_cast<size_t>(capacityPerShard);
 
-            // We allocate Buckets and Nodes in a single block per shard, +CACHE_LINE_SIZE for manual alignment
-            size_t allocationSizePerShard = bucketBytesPerShard + nodeBytesPerShard + CACHE_LINE_SIZE;
+            // Pad per-shard stride to blockAlign so every shard slice inside a NUMA
+            // Mega-Block starts on a guaranteed blockAlign boundary.
+            if (bucketBytesPerShard > SIZE_MAX - nodeBytesPerShard - blockAlign) [[unlikely]]
+            {
+                Cleanup();
+                return false;
+            }
+            size_t shardStride = (bucketBytesPerShard + nodeBytesPerShard + blockAlignMask) & ~blockAlignMask;
 
             // To eliminate "if (threshold == 0)" branches from the Lookup hot-path, 
-            // we map the percentage to a absolute generation delta
+            // we map the percentage to an absolute generation delta
             uint64_t precomputedThresholdAge;
             if (m_PromotionThreshold == 0)
             {
@@ -1125,50 +1232,68 @@ public:
                 precomputedThresholdAge = (static_cast<uint64_t>(capacityPerShard) * m_PromotionThreshold) / 100;
             }
 
-            uint32_t numValidNodes = static_cast<uint32_t>(validNumaNodes.size());
+            // Allocate ONE contiguous Mega-Block per active NUMA node instead of one
+            // OS mapping per shard. This prevents VMA/VAD exhaustion, eliminates page
+            // rounding waste, enables Transparent Huge Pages, and slashes init/cleanup syscalls.
+            const uint32_t activeNodeCount = std::min<uint32_t>(m_ShardCount, numValidNodes);
 
-            for (uint32_t i = 0; i < m_ShardCount; ++i)
+            for (uint32_t nodeSlot = 0; nodeSlot < activeNodeCount; ++nodeSlot)
             {
-                uint32_t targetPhysicalNode = validNumaNodes[i % numValidNodes];
+                const uint32_t shardsOnNode = ((m_ShardCount - 1 - nodeSlot) / numValidNodes) + 1;
 
-                void* rawBlock = TAllocator::Allocate(allocationSizePerShard, targetPhysicalNode);
-                if (!rawBlock) [[unlikely]]
+                if (shardsOnNode > (SIZE_MAX - blockAlign) / shardStride) [[unlikely]]
                 {
                     Cleanup();
                     return false;
                 }
 
-                m_Shards[i].RawMemoryBlock = rawBlock;
-                m_Shards[i].AllocationSize = allocationSizePerShard;
-
-                // Shift the raw pointer to the next absolute dynamic cache boundary
-                uintptr_t uPtr = reinterpret_cast<uintptr_t>(rawBlock);
-                uPtr = (uPtr + CACHE_LINE_MASK) & ~(uintptr_t)CACHE_LINE_MASK;
-
-                m_Shards[i].Buckets = reinterpret_cast<uint32_t*>(uPtr);
-                m_Shards[i].Nodes = reinterpret_cast<LruNode*>(uPtr + bucketBytesPerShard);
-
-                // Initialize all buckets to INVALID_INDEX (empty)
-                std::memset(m_Shards[i].Buckets, 0xFF, bucketBytesPerShard);
-
-                m_Shards[i].Capacity   = capacityPerShard;
-                m_Shards[i].BucketMask = bucketCountPerShard - 1;
-                m_Shards[i].ActiveCount.store(0, std::memory_order_relaxed);
-                m_Shards[i].LruHead    = INVALID_INDEX;
-                m_Shards[i].LruTail    = INVALID_INDEX;
-                m_Shards[i].FreeHead   = 0;
-                m_Shards[i].Generation = 0;
-
-                // Store the precomputed age limit for branchless promotion logic.
-                m_Shards[i].ThresholdAge = precomputedThresholdAge;
-
-                // Chain all newly allocated nodes into the Free List
-                for (uint32_t n = 0; n < capacityPerShard - 1; ++n)
+                const size_t nodeAllocSize = (shardStride * static_cast<size_t>(shardsOnNode)) + blockAlign;
+                void* nodeRawBlock = TAllocator::Allocate(nodeAllocSize, nodeList[nodeSlot]);
+                if (!nodeRawBlock) [[unlikely]]
                 {
-                    m_Shards[i].Nodes[n].HashNext = n + 1;
+                    Cleanup();
+                    return false;
                 }
 
-                m_Shards[i].Nodes[capacityPerShard - 1].HashNext = INVALID_INDEX;
+                // Record Mega-Block ownership on the first shard assigned to this NUMA node.
+                // Sub-sliced shards retain RawMemoryBlock == nullptr and AllocationSize == 0
+                // so GetTotalMemoryUsage() accounts accurately and Cleanup() frees each block once.
+                m_Shards[nodeSlot].RawMemoryBlock = nodeRawBlock;
+                m_Shards[nodeSlot].AllocationSize = nodeAllocSize;
+
+                // Shift the raw pointer to the next absolute blockAlign boundary
+                uintptr_t slicePtr = reinterpret_cast<uintptr_t>(nodeRawBlock);
+                slicePtr = (slicePtr + blockAlignMask) & ~static_cast<uintptr_t>(blockAlignMask);
+
+                for (uint32_t i = nodeSlot; i < m_ShardCount; i += numValidNodes)
+                {
+                    m_Shards[i].Buckets = reinterpret_cast<uint32_t*>(slicePtr);
+                    m_Shards[i].Nodes   = reinterpret_cast<LruNode*>(slicePtr + bucketBytesPerShard);
+
+                    // Initialize all buckets to INVALID_INDEX (empty)
+                    std::memset(m_Shards[i].Buckets, 0xFF, bucketBytesPerShard);
+
+                    m_Shards[i].Capacity   = capacityPerShard;
+                    m_Shards[i].BucketMask = bucketCountPerShard - 1;
+                    m_Shards[i].ActiveCount.store(0, std::memory_order_relaxed);
+                    m_Shards[i].LruHead    = INVALID_INDEX;
+                    m_Shards[i].LruTail    = INVALID_INDEX;
+                    m_Shards[i].FreeHead   = 0;
+                    m_Shards[i].Generation = 0;
+
+                    // Store the precomputed age limit for branchless promotion logic.
+                    m_Shards[i].ThresholdAge = precomputedThresholdAge;
+
+                    // Chain all newly allocated nodes into the Free List
+                    for (uint32_t n = 0; n < capacityPerShard - 1; ++n)
+                    {
+                        m_Shards[i].Nodes[n].HashNext = n + 1;
+                    }
+
+                    m_Shards[i].Nodes[capacityPerShard - 1].HashNext = INVALID_INDEX;
+
+                    slicePtr += shardStride;
+                }
             }
         }
         catch (...)
@@ -1241,6 +1366,11 @@ public:
     // Traverses all valid nodes, calls explicit destructors for keys, and 
     // safely releases all TValue references before routing memory destruction
     // back through TAllocator::Free.
+    //
+    // Executes in two passes because multiple shards share each NUMA node's
+    // contiguous Mega-Block: Pass 1 destroys all active objects across every
+    // shard while all Mega-Blocks remain mapped; Pass 2 frees each Mega-Block
+    // exactly once and destructs the Shard objects.
     // 
     // WARNING: This method performs NO synchronization. Calling Cleanup() or 
     // destructing the table while ANY threads are actively executing Add, 
@@ -1259,9 +1389,11 @@ public:
                 shardsAllocSize += CACHE_LINE_SIZE;
             }
 
+            // Pass 1: Destroy all active Keys and release Values across every shard
+            // before unmapping any shared per-NUMA-node Mega-Block.
             for (uint32_t i = 0; i < m_ShardCount; ++i)
             {
-                if (m_Shards[i].RawMemoryBlock)
+                if (m_Shards[i].Nodes)
                 {
                     uint32_t curr = m_Shards[i].LruHead;
 
@@ -1279,7 +1411,7 @@ public:
                         // Destructor Order Rule: Destroy Key BEFORE dropping the Value.
                         // If the Key struct relies on the Value for its own cleanup logic,
                         // this guarantees the Value payload is still alive.
-                        m_Shards[i].Nodes[curr].Key.~TKey();
+                        m_Shards[i].Nodes[curr].GetKey().~TKey();
 
                         if (m_Shards[i].Nodes[curr].Value)
                         {
@@ -1289,7 +1421,14 @@ public:
 
                         curr = next;
                     }
+                }
+            }
 
+            // Pass 2: Free each NUMA node's Mega-Block once and destruct Shards
+            for (uint32_t i = 0; i < m_ShardCount; ++i)
+            {
+                if (m_Shards[i].RawMemoryBlock)
+                {
                     TAllocator::Free(m_Shards[i].RawMemoryBlock, m_Shards[i].AllocationSize);
                 }
 
@@ -1309,8 +1448,11 @@ public:
     // Provides O(1) expected insertion time. If the target shard is at capacity, 
     // it enforces limits by evicting the current Least Recently Used (LRU) tail. 
     // To maintain maximum foreground responsiveness and prevent deadlocks, all 
-    // expensive operations (Key destruction and Value Release) occur strictly 
-    // OUTSIDE the critical section lock.
+    // expensive operations (non-trivial Key construction/destruction and Value
+    // Release) occur strictly OUTSIDE the critical section lock. For small,
+    // trivially copy-constructible/destructible keys, both free-list insertions
+    // and full-table evictions complete in a single lock acquisition while still
+    // invoking evictedValue->Release() strictly outside the lock.
     //
     // Collision & Overwrite Semantics:
     // - KeepIfExists: Acts as a thread-safe "Get-Or-Add". If the key already 
@@ -1325,14 +1467,14 @@ public:
     // - If Action == ReplaceIfExists: Captures the old Value that was successfully 
     // overwritten.
     // In both scenarios, the returned Value has its AddRef() automatically 
-    // incremented under the lock. The caller assumes ownership and MUST call 
-    // Release().
+    // incremented under the lock (or ownership transferred on replace). The
+    // caller assumes ownership and MUST call Release().
     // ------------------------------------------------------------------------    
     [[nodiscard]]
     bool Add(_In_      const TKey& Key,
              _In_      TValue*     InValue,
              _Out_opt_ TValue**    OutExistingValue = nullptr,
-             _In_      AddAction   Action = AddAction::KeepIfExists)
+             _In_      AddAction   Action = AddAction::KeepIfExists) noexcept
     {
         if (!m_Shards || InValue == nullptr) [[unlikely]]
         {
@@ -1353,9 +1495,13 @@ public:
 
         // Track a node cleaned in a previous iteration to prevent livelock.
         uint32_t reservedIdx = INVALID_INDEX;
+        uint64_t inflightWaitPhase = 0;
 
         while (true)
         {
+            // Overlap bucket head DRAM/L3 fetch with the atomic lock acquisition
+            CACHE_PREFETCH(&shard->Buckets[bucketIdx]);
+
             std::unique_lock<decltype(shard->Lock)> lockGuard(shard->Lock);
 
             uint32_t curr = shard->Buckets[bucketIdx];
@@ -1363,7 +1509,7 @@ public:
             // 1. Check for existing Key (Overwrite/Collision path)
             while (curr != INVALID_INDEX)
             {
-                if (shard->Nodes[curr].Hash == hash && shard->Nodes[curr].Key == Key) [[unlikely]]
+                if (shard->Nodes[curr].Hash == hash && std::as_const(shard->Nodes[curr].GetKey()) == Key) [[unlikely]]
                 {
                     TValue* valueToRelease = nullptr;
 
@@ -1409,6 +1555,18 @@ public:
                         PushMru(shard, curr);
                     }
 
+                    // If TKey is trivially destructible, reclaim the unused pre-allocated
+                    // node while still holding the lock to eliminate an extra lock/unlock cycle.
+                    if constexpr (std::is_trivially_destructible_v<TKey>)
+                    {
+                        if (reservedIdx != INVALID_INDEX)
+                        {
+                            shard->Nodes[reservedIdx].HashNext = shard->FreeHead;
+                            shard->FreeHead = reservedIdx;
+                            reservedIdx = INVALID_INDEX;
+                        }
+                    }
+
                     // Release the lock immediately before executing arbitrary destructors or releases
                     lockGuard.unlock();
 
@@ -1418,16 +1576,19 @@ public:
                     }
 
                     // Handle the unused, pre-allocated node completely outside the critical section
-                    if (reservedIdx != INVALID_INDEX)
+                    if constexpr (!std::is_trivially_destructible_v<TKey>)
                     {
-                        // Destruct the pre-constructed key out-of-lock
-                        shard->Nodes[reservedIdx].Key.~TKey();
+                        if (reservedIdx != INVALID_INDEX)
+                        {
+                            // Destruct the pre-constructed key out-of-lock
+                            shard->Nodes[reservedIdx].GetKey().~TKey();
 
-                        // Relock safely to return the clean node to the free list
-                        lockGuard.lock();
+                            // Relock safely to return the clean node to the free list
+                            lockGuard.lock();
 
-                        shard->Nodes[reservedIdx].HashNext = shard->FreeHead;
-                        shard->FreeHead = reservedIdx;
+                            shard->Nodes[reservedIdx].HashNext = shard->FreeHead;
+                            shard->FreeHead = reservedIdx;
+                        }
                     }
 
                     return (Action == AddAction::ReplaceIfExists);
@@ -1454,13 +1615,26 @@ public:
                 targetIdx = shard->FreeHead;
                 shard->FreeHead = shard->Nodes[targetIdx].HashNext;
 
-                // Drop the lock completely before executing the TKey copy constructor
-                lockGuard.unlock();
+                if constexpr (std::is_trivially_copy_constructible_v<TKey> && sizeof(TKey) <= 64)
+                {
+                    // Small trivial copy is a microscopic register/vector move: construct
+                    // in-place under the existing lock to avoid a second lock acquisition
+                    // and redundant hash bucket re-scan.
+                    new (shard->Nodes[targetIdx].KeyStorage) TKey(Key);
 
-                new (&shard->Nodes[targetIdx].Key) TKey(Key);
-                reservedIdx = targetIdx;
+                    uint32_t c = shard->ActiveCount.load(std::memory_order_relaxed);
+                    shard->ActiveCount.store(c + 1, std::memory_order_relaxed);
+                }
+                else
+                {
+                    // Drop the lock completely before executing a non-trivial or large TKey copy
+                    lockGuard.unlock();
 
-                continue;
+                    new (shard->Nodes[targetIdx].KeyStorage) TKey(Key);
+                    reservedIdx = targetIdx;
+
+                    continue;
+                }
             }
             else [[unlikely]]
             {
@@ -1470,9 +1644,10 @@ public:
                 if (targetIdx == INVALID_INDEX) [[unlikely]]
                 {
                     // All nodes are currently "in-flight" being destructed by other 
-                    // threads. Yield to let them finish and return to the FreeList
+                    // threads. Back off via the spin policy (avoids Linux CFS sched_yield storms)
+                    // to let them finish and return to the FreeList.
                     lockGuard.unlock();
-                    OsYield();
+                    TSpinWaitPolicy::SpinWait(inflightWaitPhase);
 
                     continue;
                 }
@@ -1482,28 +1657,72 @@ public:
 
                 TValue* evictedValue = shard->Nodes[targetIdx].Value;
 
-                // Clear Value first to hide this node from concurrent Lookups
-                shard->Nodes[targetIdx].Value = nullptr;
-
-                uint32_t c = shard->ActiveCount.load(std::memory_order_relaxed);
-                shard->ActiveCount.store(c - 1, std::memory_order_relaxed);
-
-                lockGuard.unlock();
-
-                // Destruct Key and Release Value outside the lock
-                shard->Nodes[targetIdx].Key.~TKey();
-
-                if (evictedValue)
+                if constexpr (std::is_trivially_destructible_v<TKey> &&
+                              std::is_trivially_copy_constructible_v<TKey> &&
+                              sizeof(TKey) <= 64)
                 {
-                    evictedValue->Release();
+                    // Fast Single-Lock Eviction Path for small trivial keys:
+                    // Old key destruction is a no-op and new key copy is a tiny bitwise
+                    // move. Repurpose the evicted slot in-place under the existing lock
+                    // (ActiveCount net delta is -1 + 1 == 0, avoiding Cache Line 3 writes),
+                    // then release the lock strictly BEFORE calling evictedValue->Release().
+                    // Halves lock acquisitions and bucket scans under eviction thrashing
+                    // and eliminates in-flight eviction windows entirely.
+                    new (shard->Nodes[targetIdx].KeyStorage) TKey(Key);
+
+                    shard->Nodes[targetIdx].Hash  = hash;
+                    shard->Nodes[targetIdx].Value = InValue;
+
+                    if (InValue) [[likely]]
+                    {
+                        InValue->AddRef();
+                    }
+
+                    shard->Nodes[targetIdx].HashNext = shard->Buckets[bucketIdx];
+                    shard->Buckets[bucketIdx] = targetIdx;
+
+                    PushMru(shard, targetIdx);
+
+                    // Drop lock strictly before releasing the evicted payload
+                    lockGuard.unlock();
+
+                    if (evictedValue) [[likely]]
+                    {
+                        evictedValue->Release();
+                    }
+
+                    if (OutExistingValue != nullptr) [[unlikely]]
+                    {
+                        *OutExistingValue = nullptr;
+                    }
+
+                    return true;
                 }
+                else
+                {
+                    // Clear Value first to hide this node from concurrent Lookups
+                    shard->Nodes[targetIdx].Value = nullptr;
 
-                // Construct the new key outside the lock to minimize critical section
-                new (&shard->Nodes[targetIdx].Key) TKey(Key);
+                    uint32_t c = shard->ActiveCount.load(std::memory_order_relaxed);
+                    shard->ActiveCount.store(c - 1, std::memory_order_relaxed);
 
-                reservedIdx = targetIdx;
+                    lockGuard.unlock();
 
-                continue;
+                    // Destruct Key and Release Value outside the lock
+                    shard->Nodes[targetIdx].GetKey().~TKey();
+
+                    if (evictedValue)
+                    {
+                        evictedValue->Release();
+                    }
+
+                    // Construct the new key outside the lock to minimize critical section
+                    new (shard->Nodes[targetIdx].KeyStorage) TKey(Key);
+
+                    reservedIdx = targetIdx;
+
+                    continue;
+                }
             }
 
             // 3. Set metadata FIRST and only link the node LAST         
@@ -1574,6 +1793,9 @@ public:
 
         uint32_t bucketIdx = static_cast<uint32_t>(hash & shard->BucketMask);
 
+        // Overlap bucket head DRAM/L3 fetch with the atomic lock acquisition
+        CACHE_PREFETCH(&shard->Buckets[bucketIdx]);
+
         // Exclusive lock acquisition
         std::unique_lock<decltype(shard->Lock)> lockGuard(shard->Lock);
 
@@ -1582,14 +1804,15 @@ public:
         while (curr != INVALID_INDEX)
         {
             // Prefetch the next link in the collision chain to hide memory latency 
-            // while the CPU performs the Key comparison
+            // while the CPU performs the Key comparison (chain length > 1 is uncommon
+            // at load factor <= 1.0, so mark unlikely to keep the fast path straight-line)
             uint32_t next = shard->Nodes[curr].HashNext;
-            if (next != INVALID_INDEX) [[likely]]
+            if (next != INVALID_INDEX) [[unlikely]]
             {
                 CACHE_PREFETCH(&shard->Nodes[next]);
             }
 
-            if (shard->Nodes[curr].Hash == hash && shard->Nodes[curr].Key == Key) [[likely]]
+            if (shard->Nodes[curr].Hash == hash && std::as_const(shard->Nodes[curr].GetKey()) == Key) [[likely]]
             {
                 TValue* val = shard->Nodes[curr].Value;
 
@@ -1598,7 +1821,8 @@ public:
                 OutValue = val;
 
                 // Optimized Threshold & Promotion Logic
-                if (curr != shard->LruHead) [[unlikely]]
+                // In any populated shard, most hits target a node other than the single LruHead
+                if (curr != shard->LruHead) [[likely]]
                 {
                     // Check if node age exceeds precomputed shard threshold.
                     // Subtraction is safe against 64-bit wrap-around.
@@ -1623,9 +1847,11 @@ public:
     // Remove
     // Manually purges a key from the cache. The node is completely detached,
     // destructed outside the lock to prevent deadlocks, and then pushed 
-    // to the FreeHead stack. Uses RAII to guarantee exception safety.
+    // to the FreeHead stack. For trivially destructible keys, the node is
+    // returned to FreeHead prior to unlocking to eliminate a second lock
+    // acquisition while still releasing TValue strictly out-of-lock.
     // ------------------------------------------------------------------------    
-    bool Remove(_In_ const TKey& Key)
+    bool Remove(_In_ const TKey& Key) noexcept
     {
         if (!m_Shards) [[unlikely]]
         {
@@ -1640,6 +1866,9 @@ public:
 
         uint32_t bucketIdx = static_cast<uint32_t>(hash & shard->BucketMask);
 
+        // Overlap bucket head DRAM/L3 fetch with the atomic lock acquisition
+        CACHE_PREFETCH(&shard->Buckets[bucketIdx]);
+
         // Acquire lock using RAII
         std::unique_lock<decltype(shard->Lock)> lockGuard(shard->Lock);
 
@@ -1648,7 +1877,7 @@ public:
 
         while (curr != INVALID_INDEX)
         {
-            if (shard->Nodes[curr].Hash == hash && shard->Nodes[curr].Key == Key) [[likely]]
+            if (shard->Nodes[curr].Hash == hash && std::as_const(shard->Nodes[curr].GetKey()) == Key) [[likely]]
             {
                 if (prev == INVALID_INDEX)
                 {
@@ -1667,24 +1896,41 @@ public:
                 uint32_t c = shard->ActiveCount.load(std::memory_order_relaxed);
                 shard->ActiveCount.store(c - 1, std::memory_order_relaxed);
 
-                // Explicit unlock before destruction
-                lockGuard.unlock();
-
-                // Destruct actual key and payload outside lock
-                shard->Nodes[curr].Key.~TKey();
-
-                if (valueToRelease) [[likely]]
+                if constexpr (std::is_trivially_destructible_v<TKey>)
                 {
-                    valueToRelease->Release();
+                    // Key destruction is a no-op and valueToRelease is already captured
+                    // locally; return node to FreeList before unlocking (1 lock total).
+                    shard->Nodes[curr].HashNext = shard->FreeHead;
+                    shard->FreeHead = curr;
+
+                    lockGuard.unlock();
+
+                    if (valueToRelease) [[likely]]
+                    {
+                        valueToRelease->Release();
+                    }
+                }
+                else
+                {
+                    // Explicit unlock before non-trivial Key destruction and Value release
+                    lockGuard.unlock();
+
+                    // Destruct actual key and payload outside lock
+                    shard->Nodes[curr].GetKey().~TKey();
+
+                    if (valueToRelease) [[likely]]
+                    {
+                        valueToRelease->Release();
+                    }
+
+                    // Relock to safely push the clean node to the FreeList
+                    lockGuard.lock();
+
+                    shard->Nodes[curr].HashNext = shard->FreeHead;
+                    shard->FreeHead = curr;
                 }
 
-                // Relock to safely push the clean node to the FreeList
-                lockGuard.lock();
-
-                shard->Nodes[curr].HashNext = shard->FreeHead;
-                shard->FreeHead = curr;
-
-                // lockGuard destructor safely releases the lock as we return
+                // lockGuard destructor safely releases the lock (if held) as we return
                 return true;
             }
 
@@ -1700,110 +1946,199 @@ public:
     // Yielding Batch Trim
     // Evicts LRU items to maintain healthy shard capacities. 
     //
-    // - Watermark Mode (Count = 0): Uses lock-free atomic reads to bypass 
-    //   healthy shards in O(1). Only triggers if a shard exceeds 90% capacity, 
-    //   trimming it down to 85% to prevent eviction thrashing.
+    // - Watermark Mode (Count = 0, Force = false): Uses lock-free atomic reads
+    //   to bypass healthy shards in O(1). Only triggers if a shard exceeds 90%
+    //   capacity, trimming it down to 85% to prevent eviction thrashing.
+    // 
+    // - Full Flush Mode (Count = 0, Force = true): Bypasses watermarks and
+    //   evicts all currently active items across all shards.
+    //
+    // - Bounded Fair Eviction (Count > 0): Distributes eviction evenly across
+    //   all shards using a rotating shard cursor and floor-divided per-shard
+    //   quotas so repeated bounded trims never disproportionately drain Shard 0.
     // 
     // - Yielding Execution: To prevent starving foreground I/O threads, the 
     //   critical section is scope-locked for *each individual node* evicted. 
     //   All Key destruction and Value Release() calls occur entirely outside 
-    //   the lock.
+    //   the lock. For trivial keys, nodes return to FreeHead before unlocking
+    //   (1 lock/item); for non-trivial keys, returning the previous freed node
+    //   is batched with detaching the next victim (K+1 locks instead of 2K).
     // ------------------------------------------------------------------------
     size_t Trim(_In_ const size_t Count = 0,
-                _In_ const bool   Force = false)
+                _In_ const bool   Force = false) noexcept
     {
         if (!m_Shards) [[unlikely]]
         {
             return 0;
         }
 
-        // If Count is 0, we enter "Watermark Mode" where the cache autonomously 
-        // cleans itself down to a healthy percentage. Otherwise, we trim a specific number.
-        bool   TrimToWatermark = (Count == 0);
-        size_t totalTrimmed    = 0;
+        // If Count is 0, we enter "Watermark Mode" (or full flush if Force == true)
+        // where the cache cleans all shards in a single sweep. Otherwise, we trim
+        // up to a specific global Count fairly distributed across shards.
+        const bool trimToWatermark = (Count == 0);
+        size_t     totalTrimmed    = 0;
 
-        for (uint32_t i = 0; i < m_ShardCount; ++i)
+        // Rotate starting shard across bounded Trim() calls by Count so successive
+        // (and concurrent) bounded trims target disjoint, evenly rotated shard ranges.
+        const uint32_t startShard = trimToWatermark ? 0 : (m_Shards[0].TrimCursor.fetch_add(static_cast<uint32_t>(Count), std::memory_order_relaxed) & (m_ShardCount - 1));
+
+        while (true)
         {
-            Shard* shard = &m_Shards[i];
+            const size_t trimmedBeforePass = totalTrimmed;
+            const size_t remaining         = trimToWatermark ? 0 : (Count - totalTrimmed);
 
-            // Define proportional watermarks based on the specific shard's capacity.
-            // High Watermark (90%): The threshold where background trimming activates.
-            // Low Watermark (85%): The target threshold we trim down to.
-            // This 5% gap prevents "trim thrashing" (constantly trimming 1 item at 90%).
-            size_t highWatermark = (static_cast<size_t>(shard->Capacity) * 90) / 100;
-            size_t lowWatermark  = (static_cast<size_t>(shard->Capacity) * 85) / 100;
+            // Floor-divided quota ensures eviction stays balanced within <= 1 item
+            // across all shards before a second pass picks up any remainder.
+            const size_t boundedShardQuota = trimToWatermark ? 0 : std::max<size_t>(1, remaining / m_ShardCount);
 
-            if (!Force)
+            for (uint32_t offset = 0; offset < m_ShardCount; ++offset)
             {
-                if (shard->ActiveCount.load(std::memory_order_relaxed) < highWatermark)
+                Shard* shard = &m_Shards[(startShard + offset) & (m_ShardCount - 1)];
+
+                // Cap per-shard work to shard->Capacity in watermark/flush mode so continuous
+                // concurrent Add() traffic on one hot shard cannot livelock Trim() indefinitely.
+                const size_t shardQuota = trimToWatermark ? static_cast<size_t>(shard->Capacity) : boundedShardQuota;
+
+                // Define proportional watermarks based on the specific shard's capacity.
+                // High Watermark (90%): The threshold where background trimming activates.
+                // Low Watermark (85%): The target threshold we trim down to.
+                // This 5% gap prevents "trim thrashing" (constantly trimming 1 item at 90%).
+                const size_t highWatermark = (static_cast<uint64_t>(shard->Capacity) * 90) / 100;
+                size_t       lowWatermark  = (static_cast<uint64_t>(shard->Capacity) * 85) / 100;
+
+                // Preserve at least a 1-item hysteresis band for small shard capacities
+                // (e.g., Capacities 11..13 where integer division yields high == low).
+                if (lowWatermark >= highWatermark && highWatermark > 0)
                 {
-                    continue;
+                    lowWatermark = highWatermark - 1;
                 }
-            }
 
-            while (shard->ActiveCount.load(std::memory_order_relaxed) > 0 &&
-                (Force || shard->ActiveCount.load(std::memory_order_relaxed) > lowWatermark) &&
-                (TrimToWatermark || totalTrimmed < Count))
-            {
-                // Acquire RAII lock for this specific iteration
-                std::unique_lock<decltype(shard->Lock)> lockGuard(shard->Lock);
-
-                // Double-check state under lock
-                if (shard->ActiveCount.load(std::memory_order_relaxed) > 0 &&
-                    (Force || shard->ActiveCount.load(std::memory_order_relaxed) > lowWatermark))
+                if (!Force)
                 {
-                    uint32_t targetIdx = shard->LruTail;
-
-                    if (targetIdx != INVALID_INDEX) [[likely]]
+                    if (shard->ActiveCount.load(std::memory_order_relaxed) < highWatermark)
                     {
-                        uint32_t nextTail = shard->Nodes[targetIdx].LruPrev;
-
-                        // Issue a software prefetch to the CPU. While we are busy 
-                        // doing the math to detach the current tail
-                        if (nextTail != INVALID_INDEX) [[likely]]
-                        {
-                            CACHE_PREFETCH(&shard->Nodes[nextTail]);
-                        }
-
-                        RemoveFromHashChain(shard, targetIdx);
-                        UnlinkLru(shard, targetIdx);
-
-                        TValue* valueToRelease = shard->Nodes[targetIdx].Value;
-                        shard->Nodes[targetIdx].Value = nullptr;
-
-                        uint32_t c = shard->ActiveCount.load(std::memory_order_relaxed);
-                        shard->ActiveCount.store(c - 1, std::memory_order_relaxed);
-
-                        // Explicit unlock before destruction
-                        lockGuard.unlock();
-
-                        // Deferred destruction logic outside lock
-                        shard->Nodes[targetIdx].Key.~TKey();
-
-                        if (valueToRelease) [[likely]]
-                        {
-                            valueToRelease->Release();
-                        }
-
-                        // Relock to safely return node to FreeList
-                        lockGuard.lock();
-
-                        shard->Nodes[targetIdx].HashNext = shard->FreeHead;
-                        shard->FreeHead = targetIdx;
-
-                        totalTrimmed++;
-
-                        // lockGuard automatically unlocks at the end of the loop scope
                         continue;
                     }
                 }
 
-                // If we reach here, the condition failed after locking, or targetIdx was invalid.
-                // lockGuard automatically unlocks as we break.
-                break;
+                size_t   trimmedInShard = 0;
+                uint32_t pendingFreeIdx = INVALID_INDEX; // Deferred FreeList return for non-trivial TKey
+
+                while (trimmedInShard < shardQuota &&
+                       (trimToWatermark || totalTrimmed < Count))
+                {
+                    const uint32_t active = shard->ActiveCount.load(std::memory_order_relaxed);
+                    if (active == 0 || (!Force && active <= lowWatermark))
+                    {
+                        break;
+                    }
+
+                    // Acquire RAII lock for this specific iteration
+                    std::unique_lock<decltype(shard->Lock)> lockGuard(shard->Lock);
+
+                    // For non-trivial TKey, return the previous iteration's cleaned node
+                    // inside the same lock acquisition used to detach the next victim,
+                    // halving lock traffic from 2K to K+1 while still yielding per item.
+                    if constexpr (!std::is_trivially_destructible_v<TKey>)
+                    {
+                        if (pendingFreeIdx != INVALID_INDEX)
+                        {
+                            shard->Nodes[pendingFreeIdx].HashNext = shard->FreeHead;
+                            shard->FreeHead = pendingFreeIdx;
+                            pendingFreeIdx  = INVALID_INDEX;
+                        }
+                    }
+
+                    // Double-check state under lock
+                    const uint32_t lockedActive = shard->ActiveCount.load(std::memory_order_relaxed);
+                    if (lockedActive > 0 && (Force || lockedActive > lowWatermark))
+                    {
+                        uint32_t targetIdx = shard->LruTail;
+
+                        if (targetIdx != INVALID_INDEX) [[likely]]
+                        {
+                            uint32_t nextTail = shard->Nodes[targetIdx].LruPrev;
+
+                            // Issue a software prefetch to the CPU. While we are busy 
+                            // doing the math to detach the current tail
+                            if (nextTail != INVALID_INDEX) [[likely]]
+                            {
+                                CACHE_PREFETCH(&shard->Nodes[nextTail]);
+                            }
+
+                            RemoveFromHashChain(shard, targetIdx);
+                            UnlinkLru(shard, targetIdx);
+
+                            TValue* valueToRelease = shard->Nodes[targetIdx].Value;
+                            shard->Nodes[targetIdx].Value = nullptr;
+
+                            shard->ActiveCount.store(lockedActive - 1, std::memory_order_relaxed);
+
+                            if constexpr (std::is_trivially_destructible_v<TKey>)
+                            {
+                                // Key destruction is a no-op; return node to FreeList
+                                // before unlocking to avoid a second lock acquisition.
+                                shard->Nodes[targetIdx].HashNext = shard->FreeHead;
+                                shard->FreeHead = targetIdx;
+
+                                lockGuard.unlock();
+
+                                if (valueToRelease) [[likely]]
+                                {
+                                    valueToRelease->Release();
+                                }
+                            }
+                            else
+                            {
+                                // Explicit unlock before non-trivial Key destruction and Value release
+                                lockGuard.unlock();
+
+                                // Deferred destruction logic outside lock
+                                shard->Nodes[targetIdx].GetKey().~TKey();
+
+                                if (valueToRelease) [[likely]]
+                                {
+                                    valueToRelease->Release();
+                                }
+
+                                // Defer returning targetIdx to FreeList until the next
+                                // iteration's lock acquisition (or post-loop cleanup).
+                                pendingFreeIdx = targetIdx;
+                            }
+
+                            trimmedInShard++;
+                            totalTrimmed++;
+
+                            // lockGuard automatically unlocks (if held) at the end of the loop scope
+                            continue;
+                        }
+                    }
+
+                    // If we reach here, the condition failed after locking, or targetIdx was invalid.
+                    // lockGuard automatically unlocks as we break.
+                    break;
+                }
+
+                // Return the final cleaned node to FreeList for non-trivial TKey
+                if constexpr (!std::is_trivially_destructible_v<TKey>)
+                {
+                    if (pendingFreeIdx != INVALID_INDEX)
+                    {
+                        std::unique_lock<decltype(shard->Lock)> lockGuard(shard->Lock);
+                        shard->Nodes[pendingFreeIdx].HashNext = shard->FreeHead;
+                        shard->FreeHead = pendingFreeIdx;
+                    }
+                }
+
+                if (!trimToWatermark && totalTrimmed >= Count)
+                {
+                    return totalTrimmed;
+                }
             }
 
-            if (!TrimToWatermark && totalTrimmed >= Count)
+            // Watermark/full-flush mode runs one pass; bounded mode stops once Count is
+            // met or a full sweep across all shards evicted zero items.
+            if (trimToWatermark || totalTrimmed >= Count || totalTrimmed == trimmedBeforePass)
             {
                 break;
             }
@@ -1822,9 +2157,14 @@ public:
     // requesting the hardware to load the next node asynchronously while the 
     // current callback executes.
     // 
-    // WARNING: The callback is invoked while holding an EXCLUSIVE lock on the 
-    // current shard. The callback MUST NOT attempt to modify the table 
-    // (Add/Remove/Trim) to prevent recursive deadlocks.
+    // WARNING: The callback is invoked while holding an EXCLUSIVE, non-recursive
+    // SpinLock on the current shard:
+    // - The callback MUST NOT invoke ANY method on this LruHashTable (Lookup,
+    //   Add, Remove, Trim, or nested Enumerate) to prevent immediate self-deadlock.
+    // - Keep the callback fast and avoid acquiring external locks (prevents
+    //   foreground spin-wait stalls and ABBA deadlocks).
+    // - The TValue* passed to Callback is a borrowed pointer valid only while
+    //   the callback executes; call Value->AddRef() if storing it past return.
     // ------------------------------------------------------------------------    
     template <typename TCallback>
     void Enumerate(_In_ const TCallback& Callback) const
@@ -1855,7 +2195,7 @@ public:
                 }
 
                 // The callback should return false to abort the enumeration early
-                if (!Callback(std::as_const(shard->Nodes[curr].Key), shard->Nodes[curr].Value))
+                if (!Callback(std::as_const(shard->Nodes[curr].GetKey()), shard->Nodes[curr].Value))
                 {
                     // lockGuard automatically unlocks as we return
                     return;

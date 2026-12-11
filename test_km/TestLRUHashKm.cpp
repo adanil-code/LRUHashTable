@@ -40,8 +40,14 @@
 #ifndef POOL_FLAG_CACHE_ALIGNED
 #define POOL_FLAG_CACHE_ALIGNED 0x0000000000000004UI64
 #endif
+#ifndef MM_ANY_NODE_OK
+#define MM_ANY_NODE_OK 0x80000000UL
+#endif
 #ifndef ALL_PROCESSOR_GROUPS
 #define ALL_PROCESSOR_GROUPS 0xFFFF
+#endif
+#ifndef PAGE_SIZE
+#define PAGE_SIZE 4096
 #endif
 #ifndef STATUS_SUCCESS
 #define STATUS_SUCCESS 0
@@ -124,38 +130,55 @@ typedef struct _POOL_EXTENDED_PARAMETER
 // Memory API
 // ----------------------------------------------------------------------------
 
-inline PVOID ExAllocatePool2(_In_ ULONG  Flags,
-                             _In_ SIZE_T NumberOfBytes,
-                             _In_ ULONG  Tag)
+#include <malloc.h>
+
+inline PVOID ExAllocatePool2(_In_ POOL_FLAGS Flags,
+                             _In_ SIZE_T     NumberOfBytes,
+                             _In_ ULONG      Tag)
 {
-    UNREFERENCED_PARAMETER(Flags);
     UNREFERENCED_PARAMETER(Tag);
 
-    return ::operator new[](NumberOfBytes, std::align_val_t{ 64 }, std::nothrow);
+    const SIZE_T alignment = 
+        (NumberOfBytes >= PAGE_SIZE) ? PAGE_SIZE : ((Flags & POOL_FLAG_CACHE_ALIGNED) ? 64 : MEMORY_ALLOCATION_ALIGNMENT);
+
+    PVOID ptr = _aligned_malloc(NumberOfBytes, alignment);
+    if (ptr && !(Flags & POOL_FLAG_UNINITIALIZED))
+    {
+        RtlZeroMemory(ptr, NumberOfBytes);
+    }
+
+    return ptr;
 }
 
-inline PVOID ExAllocatePool3(_In_ ULONG                                                       Flags,
+inline PVOID ExAllocatePool3(_In_ POOL_FLAGS                                                  Flags,
                              _In_ SIZE_T                                                      NumberOfBytes,
                              _In_ ULONG                                                       Tag,
                              _In_reads_opt_(ExtendedParametersCount) PPOOL_EXTENDED_PARAMETER ExtendedParameters,
                              _In_ ULONG                                                       ExtendedParametersCount)
 {
-    UNREFERENCED_PARAMETER(Flags);
     UNREFERENCED_PARAMETER(Tag);
     UNREFERENCED_PARAMETER(ExtendedParameters);
     UNREFERENCED_PARAMETER(ExtendedParametersCount);
 
-    return ::operator new[](NumberOfBytes, std::align_val_t{ 64 }, std::nothrow);
+    const SIZE_T alignment =
+        (NumberOfBytes >= PAGE_SIZE) ? PAGE_SIZE : ((Flags & POOL_FLAG_CACHE_ALIGNED) ? 64 : MEMORY_ALLOCATION_ALIGNMENT);
+
+    PVOID ptr = _aligned_malloc(NumberOfBytes, alignment);
+    if (ptr && !(Flags & POOL_FLAG_UNINITIALIZED))
+    {
+        RtlZeroMemory(ptr, NumberOfBytes);
+    }
+
+    return ptr;
 }
 
 inline void ExFreePoolWithTag(_In_opt_ PVOID P,
-                              _In_     ULONG Tag
-)
+                              _In_     ULONG Tag)
 {
     UNREFERENCED_PARAMETER(Tag);
     if (P)
     {
-        ::operator delete[](P, std::align_val_t{ 64 });
+        _aligned_free(P);
     }
 }
 

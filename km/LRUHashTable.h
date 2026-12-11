@@ -26,7 +26,6 @@
 
 #ifdef _KERNEL_MODE
 #include <ntddk.h>
-#include <intrin.h>
 
 // ----------------------------------------------------------------------------
 // Placement New Overloads
@@ -82,11 +81,13 @@ enum class AddAction
 // - Sharded Partitioning: The table is divided into multiple independent shards 
 //   based on logical processor count to minimize global lock contention.
 // 
-// - Flat Arrays (Mega-Block): Nodes and Buckets are pre-allocated in unified, 
-//   contiguous arrays. Linked lists (LRU and Hash Collision chains) utilize 
-//   32-bit array indices instead of 64-bit pointers. This halves the per-node 
-//   memory footprint, drastically reduces heap/pool fragmentation, and 
-//   maximizes L1/L2/TLB cache locality.
+// - Flat Arrays (Per-NUMA-Node Mega-Blocks): Nodes and Buckets are pre-allocated
+//   in one contiguous NonPaged Mega-Block per active NUMA node and sliced per
+//   shard. This eliminates per-shard segment rounding waste and PTE scatter.
+//   Linked lists (LRU and Hash Collision chains) utilize 32-bit array indices
+//   instead of 64-bit pointers. This halves the per-node memory footprint,
+//   drastically reduces heap/pool fragmentation, and maximizes L1/L2/TLB
+//   cache locality.
 // 
 // - Reference Counting: TValue MUST be a pointer to an object implementing 
 //   AddRef() and Release().
@@ -98,12 +99,13 @@ enum class AddAction
 //   single object release to maintain foreground I/O responsiveness.
 // 
 // - Lazy LRU Promotion: Uses a Generation counter to probabilistically age 
-//   items, skipping expensive exclusive lock upgrades for "hot" cache hits.
+//   items, skipping redundant LRU pointer writes on "hot" cache hits.
 // 
 // - Watermark Eviction: Trim uses ActiveCount to bypass healthy shards in O(1).
 // 
 // - NUMA Awareness: Shard memory is explicitly bound to specific NUMA nodes 
-//   to evenly distribute memory controller load and maximize bus bandwidth.
+//   with MM_ANY_NODE_OK fallback to distribute memory controller load without
+//   failing on memoryless or temporarily pressured nodes.
 // 
 // Requirement:
 // - TValue must implement thread-safe AddRef()/Release() semantics (e.g., 
@@ -127,6 +129,27 @@ class CLruHashTable
     static_assert(noexcept(static_cast<TValue*>(nullptr)->Release()),
         "TValue::Release() MUST be declared noexcept to prevent permanent capacity leaks during node eviction");
 
+private:
+    static constexpr bool kTrivialKeyCopy = __is_trivially_constructible(TKey, const TKey&) && (sizeof(TKey) <= 64);
+    static constexpr bool kTrivialKeyDtor = __is_trivially_destructible(TKey);
+
+    // Compile-time layout probe mirroring LruNode so NODE_ALIGN can align <= 64B
+    // nodes to a single cache line while falling back to natural alignment for
+    // larger/over-aligned keys (saving 19%-44% pinned NonPagedPool on >24B keys).
+    struct LruNodeLayout
+    {
+        UINT64  ullHash;                                // Cached key hash
+        UINT32  ulHashNext;                             // Hash chain or free-list next index
+        UINT32  ulLruPrev;                              // Previous (more recent) LRU index
+        alignas(TKey) UCHAR KeyStorage[sizeof(TKey)];   // Raw aligned storage for TKey
+        TValue* pValue;                                 // Intrusive ref-counted value pointer
+        UINT64  ullLastPromoted;                        // Generation stamp at last MRU promotion
+        UINT32  ulLruNext;                              // Next (less recent) LRU index
+    };
+
+    static constexpr SIZE_T NODE_ALIGN =
+        (sizeof(LruNodeLayout) <= 64 && alignof(TKey) <= 64) ? 64 : alignof(LruNodeLayout);
+
 public:
     static const ULONG  POOL_TAG      = 'LruR';
     static const UINT32 INVALID_INDEX = 0xFFFFFFFF;
@@ -134,10 +157,11 @@ public:
     // ------------------------------------------------------------------------
     // Intrusive Hash/LRU Node
     // Contains both the collision chain pointers and the doubly-linked 
-    // LRU list pointers using 32-bit array indices inside the Mega-Block.    
+    // LRU list pointers using 32-bit array indices inside the Mega-Block.
+    // TKey lives in raw aligned storage accessed via __builtin_launder so
+    // repeated in-place reuse remains strictly valid even for const/ref keys.
     // ------------------------------------------------------------------------
-
-    struct alignas(64) LruNode
+    struct alignas(NODE_ALIGN) LruNode
     {
         // --------------------------------------------------------------------
         // 1. HOT PATH: Hash Traversal
@@ -153,7 +177,7 @@ public:
         // Kept as high as possible so it remains in the same 64-byte L1 cache 
         // line as the hash variables above.
         // --------------------------------------------------------------------
-        TKey    tKey;           // Offset 16: Hash table key
+        alignas(TKey) UCHAR KeyStorage[sizeof(TKey)]; // Offset 16: Raw aligned storage for TKey
 
         // --------------------------------------------------------------------
         // 3. COLDER PATH: Payload & Eviction Meta
@@ -162,6 +186,16 @@ public:
         TValue* pValue;           // Raw pointer to intrusive ref-counted object
         UINT64  ullLastPromoted;  // Tracks the "age" relative to Shard::ullGeneration
         UINT32  ulLruNext;        // Placed at the tail.
+
+        [[nodiscard]] __forceinline TKey& GetKey() noexcept
+        {
+            return *__builtin_launder(reinterpret_cast<TKey*>(KeyStorage));
+        }
+
+        [[nodiscard]] __forceinline const TKey& GetKey() const noexcept
+        {
+            return *__builtin_launder(reinterpret_cast<const TKey*>(KeyStorage));
+        }
     };
 
     // ------------------------------------------------------------------------
@@ -183,8 +217,8 @@ public:
         alignas(64) LruNode* pNodes;               // Pointer to the segment of the unified flat node block for this shard
         UINT32*              pulBuckets;           // Pointer to the segment of the unified flat bucket block for this shard
 
-        PVOID                pRawMemoryBlock;      // Base pointer for NUMA deallocation
-        SIZE_T               szAllocationSize;     // Exact size allocated on the NUMA node
+        PVOID                pRawMemoryBlock;      // Base pointer for NUMA deallocation (owned by first shard per NUMA node)
+        SIZE_T               szAllocationSize;     // Exact size allocated on the NUMA node (non-zero only on node-owner shard)
 
         UINT32               ulBucketMask;         // Bitwise mask used to route a hash to a specific bucket index efficiently
         UINT32               ulCapacity;           // Maximum number of active LruNodes this specific shard can hold        
@@ -199,9 +233,10 @@ public:
         UINT64               ullGeneration;        // Incremented on every MRU push. Used for probabilistic lazy promotion
         UINT64               ullThresholdAge;      // Precomputed promotion age limit
 
-        // CACHE LINE 3: Active Count
+        // CACHE LINE 3: Active Count & Maintenance Atomics
         // Mutated independently, lock-free statistical reads
         alignas(64) volatile UINT32 ulActiveCount; // Tracks live items. Volatile prevents register-caching UB on lock-free reads
+        volatile LONG               lTrimCursor;   // Rotating shard cursor used by bounded Trim() on Shard[0]
     };
 
 private:
@@ -241,6 +276,87 @@ private:
     #else
         #error "MixHash requires a 64-bit architecture (x64 or ARM64)."
     #endif
+    }
+
+// ------------------------------------------------------------------------
+    // ComputeAlignOverhead (Internal)
+    // Computes the minimum padding required to guarantee uAlign alignment for
+    // an allocation of uPayloadBytes. ExAllocatePool2 and ExAllocatePool3
+    // guarantee PAGE_SIZE alignment for requests >= PAGE_SIZE and
+    // MEMORY_ALLOCATION_ALIGNMENT below PAGE_SIZE, eliminating wasted
+    // trailing pages on page-multiple allocations.
+    // ------------------------------------------------------------------------
+    [[nodiscard]] static constexpr SIZE_T ComputeAlignOverhead(_In_ SIZE_T uPayloadBytes,
+                                                               _In_ SIZE_T uAlign) noexcept
+    {
+        const SIZE_T uGuaranteedAlign = (uPayloadBytes >= PAGE_SIZE)
+                                        ? PAGE_SIZE
+                                        : MEMORY_ALLOCATION_ALIGNMENT;
+        return (uAlign > uGuaranteedAlign) ? (uAlign - uGuaranteedAlign) : 0;
+    }
+
+    // ------------------------------------------------------------------------
+    // AllocatePoolForNode (Internal)
+    // Allocates NonPaged pool memory on the requested NUMA node with
+    // MM_ANY_NODE_OK fallback, or fast-paths directly to ExAllocatePool2 when
+    // explicit multi-node affinity is not required.
+    // ------------------------------------------------------------------------
+    [[nodiscard]] static PVOID AllocatePoolForNode(_In_ ULONG64 ulPoolFlags,
+                                                   _In_ SIZE_T  uBytes,
+                                                   _In_ USHORT  usTargetNode,
+                                                   _In_ BOOLEAN bUseNumaAffinity) noexcept
+    {
+        PAGED_CODE();
+
+        if (!bUseNumaAffinity)
+        {
+            return ExAllocatePool2(ulPoolFlags,
+                                   uBytes,
+                                   POOL_TAG);
+        }
+
+        POOL_EXTENDED_PARAMETER extendedParams = {};
+
+        extendedParams.Type          = PoolExtendedParameterNumaNode;
+        extendedParams.Optional      = 1;
+        extendedParams.PreferredNode = static_cast<ULONG>(usTargetNode) | static_cast<ULONG>(MM_ANY_NODE_OK);
+
+        return ExAllocatePool3(ulPoolFlags,
+                               uBytes,
+                               POOL_TAG,
+                               &extendedParams,
+                               1);
+    }
+
+    // ------------------------------------------------------------------------
+    // NodeHasLocalNonPagedMemory (Internal)
+    // Performs a strict single-page probe (without MM_ANY_NODE_OK) to verify
+    // that usNode has local physical NonPaged RAM rather than being a
+    // memoryless CPU-only node. Prevents memoryless nodes from silently
+    // spilling their slabs onto Node 0 and skewing memory controller balance.
+    // ------------------------------------------------------------------------
+    [[nodiscard]] static BOOLEAN NodeHasLocalNonPagedMemory(_In_ USHORT usNode) noexcept
+    {
+        PAGED_CODE();
+
+        POOL_EXTENDED_PARAMETER probeParams = {};
+
+        probeParams.Type          = PoolExtendedParameterNumaNode;
+        probeParams.Optional      = 0;
+        probeParams.PreferredNode = static_cast<ULONG>(usNode);
+
+        PVOID pProbe = ExAllocatePool3(POOL_FLAG_NON_PAGED | POOL_FLAG_UNINITIALIZED,
+                                       PAGE_SIZE,
+                                       POOL_TAG,
+                                       &probeParams,
+                                       1);
+        if (pProbe) [[likely]]
+        {
+            ExFreePoolWithTag(pProbe, POOL_TAG);
+            return TRUE;
+        }
+
+        return FALSE;
     }
 
     // ------------------------------------------------------------------------
@@ -395,8 +511,14 @@ public:
     // Initialize
     // Allocates non-paged pool memory for the hash table array. Dynamically 
     // calculates shard count based on active processor cores to avoid 
-    // cache-line ping-pong under heavy reader loads. Ensures absolute 64-byte 
-    // alignment for buckets and precomputes age thresholds.
+    // cache-line ping-pong under heavy loads. Discovers active, memory-backed
+    // NUMA nodes (filtering out memoryless CPU-only nodes), partitions shards
+    // into contiguous per-node ranges for optimal Trim/Enumerate DTLB locality,
+    // and allocates bounded NonPaged Mega-Blocks (up to 16 MB per slab, with
+    // adaptive halving fallback down to 1 shard under pool fragmentation)
+    // bound to each node with MM_ANY_NODE_OK fallback. Ensures strict
+    // max(64, alignof(LruNode)) alignment without wasting trailing pages on
+    // page-multiple allocations, and precomputes age thresholds.
     // 
     // The shard metadata array AND the mega-blocks are exclusively allocated
     // from non-paged pool memory. This guarantees the cache remains memory-resident,
@@ -429,18 +551,13 @@ public:
             ulNumProcs = 1;
         }
 
-        // Aggressive dispersion for massive core counts
-        ULONG ulTargetShards = ulNumProcs * 32;
+        // Aggressive dispersion for massive core counts (clamped to 4096 before shift loop)
+        constexpr ULONG ulMaxShards        = 4096;
+        constexpr ULONG ulMinItemsPerShard = 64;
 
-        // To prevent premature evictions due to imperfect hash distribution 
-        // (hash clustering), a shard needs enough capacity to absorb variance.
-        // 64 items is the minimum safe floor to absorb statistical clustering.
-        ULONG ulMinItemsPerShard = 64;
-
-        // Calculate the maximum number of shards we can support without 
-        // starving any shard of items        
-        SIZE_T uRawMaxShards = uTotalEntries / ulMinItemsPerShard;
-        ULONG ulMaxShardsForCapacity = (uRawMaxShards > 0xFFFFFFFF) ? 0xFFFFFFFF : static_cast<ULONG>(uRawMaxShards);
+        ULONG  ulTargetShards         = (ulNumProcs > (ulMaxShards / 32)) ? ulMaxShards : (ulNumProcs * 32);
+        SIZE_T uRawMaxShards          = uTotalEntries / ulMinItemsPerShard;
+        ULONG  ulMaxShardsForCapacity = (uRawMaxShards > ulMaxShards) ? ulMaxShards : static_cast<ULONG>(uRawMaxShards);
 
         // Absolute fallback for legitimately tiny tables (e.g., uTotalEntries < 64).
         // This forces tiny tables into a single shard, completely preventing 
@@ -458,16 +575,10 @@ public:
 
         m_ulShardCount = 1;
 
-        // We round DOWN to the nearest power of 2 here 
+        // We round DOWN to the nearest power of 2 here
         while ((m_ulShardCount << 1) <= ulTargetShards)
         {
             m_ulShardCount <<= 1;
-        }
-
-        // Enforce the modern hardware ceiling
-        if (m_ulShardCount > 4096)
-        {
-            m_ulShardCount = 4096;
         }
 
         // Prevent unrealistic capacity requests
@@ -477,24 +588,17 @@ public:
             return STATUS_INVALID_PARAMETER;
         }
 
-        // Non-Paged Pool Allocation with NUMA.
-        // The contiguous Shard array is pinned in physical RAM. Because it
-        // is a single array, we bind the entire block to the local NUMA node.
-        // Over-allocate by 64 bytes and shift to guarantee strict 64-byte cache-line
-        // alignment even when the OS pool returns 16-byte aligned sub-page blocks.
-        POOL_EXTENDED_PARAMETER shardExtParams = { 0 };
+        // Non-Paged Pool Allocation.
+        // Zero-initialized (no POOL_FLAG_UNINITIALIZED) so partial-init Cleanup() sees NULL pointers.
+        // ExAllocatePool2 natively prefers the calling processor's local NUMA node with closest-node
+        // fallback and guarantees PAGE_SIZE alignment for >= PAGE_SIZE requests (zero padding waste).
+        const SIZE_T uShardsPayload   = sizeof(Shard) * static_cast<SIZE_T>(m_ulShardCount);
+        const SIZE_T uShardsAlignPad  = ComputeAlignOverhead(uShardsPayload, alignof(Shard));
+        const SIZE_T uShardsAllocSize = uShardsPayload + uShardsAlignPad;
 
-        shardExtParams.Type          = PoolExtendedParameterNumaNode;
-        shardExtParams.Optional      = 1;
-        shardExtParams.PreferredNode = KeGetCurrentNodeNumber();
-
-        SIZE_T uShardsAllocSize = (sizeof(Shard) * static_cast<SIZE_T>(m_ulShardCount)) + 64;
-
-        PVOID pRawShardsBlock = ExAllocatePool3(POOL_FLAG_NON_PAGED,
+        PVOID pRawShardsBlock = ExAllocatePool2(POOL_FLAG_NON_PAGED,
                                                 uShardsAllocSize,
-                                                POOL_TAG,
-                                                &shardExtParams,
-                                                1);
+                                                POOL_TAG);
         if (!pRawShardsBlock) [[unlikely]]
         {
             m_ulShardCount = 0;
@@ -502,8 +606,9 @@ public:
         }
 
         // Shift the raw Shard array pointer to the next absolute 64-byte boundary
+        constexpr UINT_PTR uShardAlignMask = alignof(Shard) - 1;
         UINT_PTR uShardPtr = reinterpret_cast<UINT_PTR>(pRawShardsBlock);
-        uShardPtr = (uShardPtr + 63) & ~(UINT_PTR)63;
+        uShardPtr = (uShardPtr + uShardAlignMask) & ~uShardAlignMask;
         m_pShards = reinterpret_cast<Shard*>(uShardPtr);
 
         m_pShards[0].pRawShardsBlock = pRawShardsBlock;
@@ -533,23 +638,31 @@ public:
             ulBucketCountPerShard <<= 1;
         }
 
-        // Calculate bucket size and pad it to the nearest 64 bytes for relative alignment
-        SIZE_T uBucketBytesPerShard = sizeof(UINT32) * static_cast<SIZE_T>(ulBucketCountPerShard);
-        uBucketBytesPerShard = (uBucketBytesPerShard + 63) & ~(SIZE_T)63;
+        // Enforce the stricter of 64 bytes and alignof(LruNode) so over-aligned TKey is never misaligned
+        constexpr SIZE_T uBlockAlign     = (alignof(LruNode) > 64) ? alignof(LruNode) : 64;
+        constexpr SIZE_T uBlockAlignMask = uBlockAlign - 1;
 
-        if (ulCapacityPerShard > (~(SIZE_T)0 - uBucketBytesPerShard - 64) / sizeof(LruNode)) [[unlikely]]
+        if (ulBucketCountPerShard > (~(SIZE_T)0 - uBlockAlign) / sizeof(UINT32)) [[unlikely]]
+        {
+            Cleanup();
+            return STATUS_INVALID_PARAMETER;
+        }
+
+        // Calculate bucket size and pad it to uBlockAlign for relative alignment of pNodes
+        SIZE_T uBucketBytesPerShard = sizeof(UINT32) * static_cast<SIZE_T>(ulBucketCountPerShard);
+        uBucketBytesPerShard = (uBucketBytesPerShard + uBlockAlignMask) & ~uBlockAlignMask;
+
+        if (ulCapacityPerShard > (~(SIZE_T)0 - uBucketBytesPerShard - uBlockAlign) / sizeof(LruNode)) [[unlikely]]
         {
             Cleanup();
             return STATUS_INVALID_PARAMETER;
         }
 
         SIZE_T uNodeBytesPerShard = sizeof(LruNode) * static_cast<SIZE_T>(ulCapacityPerShard);
-
-        // Over-allocate by 64 bytes to allow for manual absolute alignment
-        SIZE_T uAllocationSizePerShard = uBucketBytesPerShard + uNodeBytesPerShard + 64;
+        SIZE_T uShardStride       = (uBucketBytesPerShard + uNodeBytesPerShard + uBlockAlignMask) & ~uBlockAlignMask;
 
         // To avoid "if (threshold == 0)" branches from the Lookup hot-path, 
-        // we map the percentage to a absolute generation delta 
+        // we map the percentage to an absolute generation delta 
         UINT64 ullPrecomputedThresholdAge;
 
         if (m_ulPromotionThreshold == 0)
@@ -568,113 +681,231 @@ public:
             ullPrecomputedThresholdAge = ((UINT64)ulCapacityPerShard * m_ulPromotionThreshold) / 100;
         }
 
-        // Map Active NUMA Topology
-        USHORT usHighestNode = KeQueryHighestNodeNumber();
-        ULONG ulMaxNodes     = usHighestNode + 1;
+        // Map Active NUMA Topology.
+        // Skip topology probing on single-node (non-NUMA) systems or single-shard tables,
+        // letting ExAllocatePool2 allocate directly from the calling processor's local node.
+        const USHORT usHighestNode    = KeQueryHighestNodeNumber();
+        const ULONG  ulMaxNodes       = static_cast<ULONG>(usHighestNode) + 1;
+        BOOLEAN      bUseNumaAffinity = (usHighestNode > 0) && (m_ulShardCount > 1);
 
-        USHORT* pusActiveNodes = static_cast<USHORT*>(ExAllocatePool2(POOL_FLAG_PAGED | POOL_FLAG_UNINITIALIZED,
-                                                                      ulMaxNodes * sizeof(USHORT),
-                                                                      POOL_TAG));
-        ULONG ulActiveNodeCount = 0;
+        // Stack-backed buffers avoid temporary heap allocations on <= 64-node systems
+        // (covers all standard Windows pool topologies; falls back to paged pool if > 64).
+        constexpr ULONG kStackNodeLimit = 64;
+        USHORT          StackActiveNodes[kStackNodeLimit];
+        USHORT          StackMemoryNodes[kStackNodeLimit];
+        USHORT*         pusHeapNodes      = NULL;
+        USHORT*         pusTargetNodes    = NULL;
+        ULONG           ulTargetNodeCount = 1;
 
-        if (pusActiveNodes) [[likely]]
+        if (bUseNumaAffinity)
         {
-            for (USHORT usNode = 0; usNode <= usHighestNode; ++usNode)
-            {
-                GROUP_AFFINITY Affinity = { 0 };                
-                KeQueryNodeActiveAffinity(usNode, &Affinity, NULL);
+            USHORT* pusActiveNodes = StackActiveNodes;
+            USHORT* pusMemoryNodes = StackMemoryNodes;
 
-                // Verify the node actually has active processors assigned to it
-                if (Affinity.Mask != 0)
+            if (ulMaxNodes > kStackNodeLimit) [[unlikely]]
+            {
+                pusHeapNodes = static_cast<USHORT*>(ExAllocatePool2(POOL_FLAG_PAGED | POOL_FLAG_UNINITIALIZED,
+                                                                    ulMaxNodes * 2 * sizeof(USHORT),
+                                                                    POOL_TAG));
+                if (pusHeapNodes)
                 {
-                    pusActiveNodes[ulActiveNodeCount++] = usNode;
+                    pusActiveNodes = pusHeapNodes;
+                    pusMemoryNodes = pusHeapNodes + ulMaxNodes;
+                }
+                else
+                {
+                    pusActiveNodes = NULL;
+                    pusMemoryNodes = NULL;
                 }
             }
-        }
 
-        BOOLEAN bHasPopulatedActiveNodes = (ulActiveNodeCount > 0);
-
-        // If allocation failed or OS returned 0 active nodes
-        if (!bHasPopulatedActiveNodes) [[unlikely]]
-        {
-            ulActiveNodeCount = ulMaxNodes;
-        }
-
-        // Allocate Shard Mega-Blocks
-        for (ULONG ulIdx = 0; ulIdx < m_ulShardCount; ++ulIdx)
-        {
-            USHORT usTargetNode;
-
-            // Route the shard using our compacted list of truly active nodes
-            if (bHasPopulatedActiveNodes && pusActiveNodes && pusActiveNodes[ulIdx % ulActiveNodeCount] <= usHighestNode) [[likely]]
+            if (pusActiveNodes) [[likely]]
             {
-                usTargetNode = pusActiveNodes[ulIdx % ulActiveNodeCount];
+                ULONG ulActiveNodeCount = 0;
+                ULONG ulMemoryNodeCount = 0;
+
+                for (ULONG ulNode = 0; ulNode < ulMaxNodes; ++ulNode)
+                {
+                    GROUP_AFFINITY Affinity = {};
+                    KeQueryNodeActiveAffinity(static_cast<USHORT>(ulNode), &Affinity, NULL);
+
+                    // Verify the node actually has active processors assigned to it
+                    if (Affinity.Mask != 0)
+                    {
+                        const USHORT usNode = static_cast<USHORT>(ulNode);
+                        pusActiveNodes[ulActiveNodeCount++] = usNode;
+
+                        // Filter out memoryless CPU-only nodes so they don't skew Node 0
+                        if (NodeHasLocalNonPagedMemory(usNode))
+                        {
+                            pusMemoryNodes[ulMemoryNodeCount++] = usNode;
+                        }
+                    }
+                }
+
+                if (ulMemoryNodeCount > 0) [[likely]]
+                {
+                    pusTargetNodes    = pusMemoryNodes;
+                    ulTargetNodeCount = ulMemoryNodeCount;
+                }
+                else if (ulActiveNodeCount > 0)
+                {
+                    // Fallback to all CPU-active nodes if strict memory probes failed
+                    // (e.g., transient memory pressure or Driver Verifier Special Pool)
+                    pusTargetNodes    = pusActiveNodes;
+                    ulTargetNodeCount = ulActiveNodeCount;
+                }
+                else
+                {
+                    // If OS returned 0 active nodes, fall back to identity node indices
+                    ulTargetNodeCount = ulMaxNodes;
+                }
             }
             else
             {
-                usTargetNode = (USHORT)(ulIdx % ulActiveNodeCount);
+                // If paged topology buffer allocation failed, fall back to identity node indices
+                ulTargetNodeCount = ulMaxNodes;
             }
 
-            POOL_EXTENDED_PARAMETER extendedParams = { 0 };
-
-            extendedParams.Type          = PoolExtendedParameterNumaNode;
-            extendedParams.Optional      = 1;
-            extendedParams.PreferredNode = usTargetNode;
-
-            PVOID pRawBlock = ExAllocatePool3(POOL_FLAG_NON_PAGED | POOL_FLAG_UNINITIALIZED,
-                                              uAllocationSizePerShard,
-                                              POOL_TAG,
-                                              &extendedParams,
-                                              1);
-            if (!pRawBlock) [[unlikely]]
+            // If only a single RAM-backed node exists and matches the current processor's node,
+            // fast-path directly to ExAllocatePool2
+            if (ulTargetNodeCount == 1 && pusTargetNodes &&
+                pusTargetNodes[0] == KeGetCurrentNodeNumber())
             {
-                if (pusActiveNodes)
+                bUseNumaAffinity = FALSE;
+            }
+        }
+
+        // Allocate bounded contiguous NonPaged Mega-Blocks per target NUMA node and slice
+        // shards out of them (reduces segment page rounding waste and improves DTLB locality).
+        // Capping slabs at 16 MB preserves 2 MB large-page density while preventing big-pool /
+        // system-PTE fragmentation and allowing graceful per-chunk spillover under pressure.
+        constexpr SIZE_T kMaxChunkBytes      = 16ULL * 1024ULL * 1024ULL;
+        const ULONG      ulMaxShardsPerChunk =
+            (uShardStride >= kMaxChunkBytes) ? 1UL : static_cast<ULONG>(kMaxChunkBytes / uShardStride);
+
+        // Assign contiguous shard ranges per NUMA node: preserves identical uniform load under
+        // MixHash() on Lookup/Add/Remove while giving Trim/Enumerate/Cleanup linear DTLB locality.
+        const ULONG ulActiveMegaBlocks  = (m_ulShardCount < ulTargetNodeCount) ? m_ulShardCount : ulTargetNodeCount;
+        const ULONG ulBaseShardsPerNode = m_ulShardCount / ulActiveMegaBlocks;
+        const ULONG ulRemainderShards   = m_ulShardCount % ulActiveMegaBlocks;
+
+        ULONG ulShardCursor = 0;
+
+        for (ULONG ulNodeSlot = 0; ulNodeSlot < ulActiveMegaBlocks; ++ulNodeSlot)
+        {
+            const USHORT usTargetNode   = pusTargetNodes ? pusTargetNodes[ulNodeSlot] : static_cast<USHORT>(ulNodeSlot);
+            const ULONG  ulShardsOnNode = ulBaseShardsPerNode + ((ulNodeSlot < ulRemainderShards) ? 1UL : 0UL);
+
+            ULONG ulShardsRemaining = ulShardsOnNode;
+            ULONG ulDesiredChunk    = (ulShardsRemaining < ulMaxShardsPerChunk) ? ulShardsRemaining : ulMaxShardsPerChunk;
+
+            while (ulShardsRemaining > 0)
+            {
+                ULONG    ulChunkShards   = (ulShardsRemaining < ulDesiredChunk) ? ulShardsRemaining : ulDesiredChunk;
+                PVOID    pRawBlock       = NULL;
+                SIZE_T   uChunkAllocSize = 0;
+                NTSTATUS ntFailStatus    = STATUS_INSUFFICIENT_RESOURCES;
+
+                // Adaptive halving fallback: if a large contiguous slab fails due to pool/PTE
+                // fragmentation, shrink the chunk size down toward 1 shard before giving up.
+                for (;;)
                 {
-                    ExFreePoolWithTag(pusActiveNodes, POOL_TAG);
+                    const SIZE_T uChunkPayload = uShardStride * static_cast<SIZE_T>(ulChunkShards);
+                    const SIZE_T uChunkAlign   = ComputeAlignOverhead(uChunkPayload, uBlockAlign);
+
+                    if (uChunkPayload > (~(SIZE_T)0 - uChunkAlign)) [[unlikely]]
+                    {
+                        if (ulChunkShards > 1)
+                        {
+                            ulChunkShards >>= 1;
+                            continue;
+                        }
+
+                        ntFailStatus = STATUS_INVALID_PARAMETER;
+                        break;
+                    }
+
+                    uChunkAllocSize = uChunkPayload + uChunkAlign;
+                    pRawBlock       = AllocatePoolForNode(POOL_FLAG_NON_PAGED | POOL_FLAG_UNINITIALIZED,
+                                                          uChunkAllocSize,
+                                                          usTargetNode,
+                                                          bUseNumaAffinity);
+                    if (pRawBlock || ulChunkShards == 1) [[likely]]
+                    {
+                        break;
+                    }
+
+                    ulChunkShards >>= 1;
                 }
 
-                Cleanup();
-                return STATUS_INSUFFICIENT_RESOURCES;
+                if (!pRawBlock) [[unlikely]]
+                {
+                    if (pusHeapNodes)
+                    {
+                        ExFreePoolWithTag(pusHeapNodes, POOL_TAG);
+                    }
+
+                    Cleanup();
+                    return ntFailStatus;
+                }
+
+                // Reuse the smaller working chunk size for subsequent slabs on this node
+                if (ulChunkShards < ulDesiredChunk) [[unlikely]]
+                {
+                    ulDesiredChunk = ulChunkShards;
+                }
+
+                // Record Mega-Block chunk ownership on the first shard mapped to this slab
+                m_pShards[ulShardCursor].pRawMemoryBlock  = pRawBlock;
+                m_pShards[ulShardCursor].szAllocationSize = uChunkAllocSize;
+
+                // Shift the raw pointer to the next absolute uBlockAlign boundary
+                UINT_PTR uSlicePtr = reinterpret_cast<UINT_PTR>(pRawBlock);
+                uSlicePtr = (uSlicePtr + uBlockAlignMask) & ~static_cast<UINT_PTR>(uBlockAlignMask);
+
+                for (ULONG ulOffset = 0; ulOffset < ulChunkShards; ++ulOffset)
+                {
+                    const ULONG ulIdx = ulShardCursor + ulOffset;
+
+                    m_pShards[ulIdx].pulBuckets = reinterpret_cast<UINT32*>(uSlicePtr);
+                    m_pShards[ulIdx].pNodes     = reinterpret_cast<LruNode*>(uSlicePtr + uBucketBytesPerShard);
+
+                    // Initialize all buckets to INVALID_INDEX (empty)
+                    RtlFillMemory(m_pShards[ulIdx].pulBuckets,
+                                  uBucketBytesPerShard,
+                                  0xFF);
+
+                    ExInitializePushLock(&m_pShards[ulIdx].lockPush);
+
+                    m_pShards[ulIdx].ulCapacity      = ulCapacityPerShard;
+                    m_pShards[ulIdx].ulBucketMask    = ulBucketCountPerShard - 1;
+                    m_pShards[ulIdx].ulActiveCount   = 0;
+                    m_pShards[ulIdx].ulLruHead       = INVALID_INDEX;
+                    m_pShards[ulIdx].ulLruTail       = INVALID_INDEX;
+                    m_pShards[ulIdx].ulFreeHead      = 0;
+                    m_pShards[ulIdx].ullGeneration   = 0;
+                    m_pShards[ulIdx].ullThresholdAge = ullPrecomputedThresholdAge;
+
+                    for (UINT32 ulNodeIdx = 0; ulNodeIdx < ulCapacityPerShard - 1; ++ulNodeIdx)
+                    {
+                        m_pShards[ulIdx].pNodes[ulNodeIdx].ulHashNext = ulNodeIdx + 1;
+                    }
+
+                    m_pShards[ulIdx].pNodes[ulCapacityPerShard - 1].ulHashNext = INVALID_INDEX;
+
+                    uSlicePtr += uShardStride;
+                }
+
+                ulShardCursor     += ulChunkShards;
+                ulShardsRemaining -= ulChunkShards;
             }
-
-            m_pShards[ulIdx].pRawMemoryBlock  = pRawBlock;
-            m_pShards[ulIdx].szAllocationSize = uAllocationSizePerShard;
-
-            // Shift the raw pointer to the next absolute 64-byte boundary.
-            UINT_PTR uPtr = reinterpret_cast<UINT_PTR>(pRawBlock);
-            uPtr = (uPtr + 63) & ~(UINT_PTR)63;
-
-            m_pShards[ulIdx].pulBuckets = reinterpret_cast<UINT32*>(uPtr);
-            m_pShards[ulIdx].pNodes     = reinterpret_cast<LruNode*>(uPtr + uBucketBytesPerShard);
-
-            // Initialize all buckets to INVALID_INDEX (empty)
-            RtlFillMemory(m_pShards[ulIdx].pulBuckets,
-                          uBucketBytesPerShard,
-                          0xFF);
-
-            ExInitializePushLock(&m_pShards[ulIdx].lockPush);
-
-            m_pShards[ulIdx].ulCapacity      = ulCapacityPerShard;
-            m_pShards[ulIdx].ulBucketMask    = ulBucketCountPerShard - 1;
-            m_pShards[ulIdx].ulActiveCount   = 0;
-            m_pShards[ulIdx].ulLruHead       = INVALID_INDEX;
-            m_pShards[ulIdx].ulLruTail       = INVALID_INDEX;
-            m_pShards[ulIdx].ulFreeHead      = 0;
-            m_pShards[ulIdx].ullGeneration   = 0;
-            m_pShards[ulIdx].ullThresholdAge = ullPrecomputedThresholdAge;
-
-            for (UINT32 ulNodeIdx = 0; ulNodeIdx < ulCapacityPerShard - 1; ++ulNodeIdx)
-            {
-                m_pShards[ulIdx].pNodes[ulNodeIdx].ulHashNext = ulNodeIdx + 1;
-            }
-
-            m_pShards[ulIdx].pNodes[ulCapacityPerShard - 1].ulHashNext = INVALID_INDEX;
         }
 
         // Clean up the temporary active node map array
-        if (pusActiveNodes) [[likely]]
+        if (pusHeapNodes) [[unlikely]]
         {
-            ExFreePoolWithTag(pusActiveNodes, POOL_TAG);
+            ExFreePoolWithTag(pusHeapNodes, POOL_TAG);
         }
 
         return STATUS_SUCCESS;
@@ -697,7 +928,8 @@ public:
             return 0;
         }
 
-        SIZE_T uTotalBytes = (sizeof(Shard) * static_cast<SIZE_T>(m_ulShardCount)) + 64;
+        const SIZE_T uShardsPayload = sizeof(Shard) * static_cast<SIZE_T>(m_ulShardCount);
+        SIZE_T       uTotalBytes = uShardsPayload + ComputeAlignOverhead(uShardsPayload, alignof(Shard));        
 
         for (ULONG ulIdx = 0; ulIdx < m_ulShardCount; ++ulIdx)
         {
@@ -739,6 +971,8 @@ public:
     // Cleanup
     // Traverses all valid nodes, calls explicit destructors for keys, and 
     // safely releases all TValue references before freeing the mega-blocks.
+    // Runs in two passes so all shards sharing a NUMA Mega-Block are destroyed
+    // before any Mega-Block is unmapped.
     // 
     // WARNING: This method performs NO synchronization. Calling Cleanup() or 
     // destructing the table while ANY threads are actively executing Add, 
@@ -754,9 +988,10 @@ public:
         {
             PVOID pRawShardsBlock = m_pShards[0].pRawShardsBlock;
 
+            // Pass 1: Destroy all active keys and release values while all Mega-Blocks remain mapped
             for (ULONG ulIdx = 0; ulIdx < m_ulShardCount; ++ulIdx)
             {
-                if (m_pShards[ulIdx].pRawMemoryBlock) [[likely]]
+                if (m_pShards[ulIdx].pNodes) [[likely]]
                 {
                     UINT32 ulCurr = m_pShards[ulIdx].ulLruHead;
 
@@ -771,7 +1006,7 @@ public:
                             CACHE_PREFETCH(&m_pShards[ulIdx].pNodes[ulNext]);
                         }
 
-                        m_pShards[ulIdx].pNodes[ulCurr].tKey.~TKey();
+                        m_pShards[ulIdx].pNodes[ulCurr].GetKey().~TKey();
 
                         if (m_pShards[ulIdx].pNodes[ulCurr].pValue) [[likely]]
                         {
@@ -781,7 +1016,14 @@ public:
 
                         ulCurr = ulNext;
                     }
+                }
+            }
 
+            // Pass 2: Free each per-NUMA-node Mega-Block once
+            for (ULONG ulIdx = 0; ulIdx < m_ulShardCount; ++ulIdx)
+            {
+                if (m_pShards[ulIdx].pRawMemoryBlock)
+                {
                     ExFreePoolWithTag(m_pShards[ulIdx].pRawMemoryBlock,
                                       POOL_TAG);
                 }
@@ -804,8 +1046,9 @@ public:
     // Provides O(1) expected insertion time. If the target shard is at capacity, 
     // it enforces limits by evicting the current Least Recently Used (LRU) tail. 
     // To maintain maximum foreground responsiveness and prevent deadlocks, all 
-    // expensive operations (Key destruction and Value Release) occur strictly 
-    // OUTSIDE the critical section lock.
+    // expensive operations (non-trivial Key destruction/copy and Value Release)
+    // occur strictly OUTSIDE the critical section lock. Small trivial keys
+    // complete free-list inserts and full-table evictions in one push-lock.
     //
     // Collision & Overwrite Semantics:
     // - KeepIfExists: Acts as a thread-safe "Get-Or-Add". If the key already exists, 
@@ -820,8 +1063,8 @@ public:
     // - If Action == ReplaceIfExists: Captures the old Value that was successfully 
     // overwritten.
     // In both scenarios, the returned Value has its AddRef() automatically 
-    // incremented under the lock. The caller assumes ownership and MUST call 
-    // Release().
+    // incremented under the lock (or ownership transferred on replace). The
+    // caller assumes ownership and MUST call Release().
     // ------------------------------------------------------------------------    
     [[nodiscard]]
     BOOLEAN Add(_In_      const TKey& __restrict tKey,
@@ -853,6 +1096,9 @@ public:
 
         while (TRUE)
         {
+            // Overlap bucket head DRAM/L3 fetch with the out-of-line push-lock acquire
+            CACHE_PREFETCH(&pShard->pulBuckets[ulBucketIdx]);
+
             KeEnterCriticalRegion();
             ExAcquirePushLockExclusive(&pShard->lockPush);
 
@@ -861,7 +1107,8 @@ public:
             // 1. Check if the key already exists (Collision path)
             while (ulCurr != INVALID_INDEX)
             {
-                if (pShard->pNodes[ulCurr].ullHash == ullHash && pShard->pNodes[ulCurr].tKey == tKey) [[unlikely]]
+                if (pShard->pNodes[ulCurr].ullHash == ullHash &&
+                    static_cast<const TKey&>(pShard->pNodes[ulCurr].GetKey()) == tKey) [[unlikely]]
                 {
                     TValue* pValueToRelease = NULL;
 
@@ -869,8 +1116,6 @@ public:
                     // Either return the existing value or replace it based on the Action.
                     if (Action == AddAction::KeepIfExists)
                     {
-                        pValueToRelease = NULL;
-
                         if (ppOutExistingValue != NULL) [[unlikely]]
                         {
                             if (pShard->pNodes[ulCurr].pValue) [[likely]]
@@ -885,11 +1130,7 @@ public:
                     {
                         pValueToRelease = pShard->pNodes[ulCurr].pValue;
                         pShard->pNodes[ulCurr].pValue = pInValue;
-
-                        if (pInValue) [[likely]]
-                        {
-                            pInValue->AddRef();
-                        }
+                        pInValue->AddRef();
 
                         // If caller wants the evicted value, transfer ownership
                         if (ppOutExistingValue != NULL) [[unlikely]]
@@ -905,6 +1146,17 @@ public:
                         PushMru(pShard, ulCurr);
                     }
 
+                    // Reclaim unused reserved node under the existing lock if TKey dtor is trivial
+                    if constexpr (kTrivialKeyDtor)
+                    {
+                        if (ulReservedIdx != INVALID_INDEX)
+                        {
+                            pShard->pNodes[ulReservedIdx].ulHashNext = pShard->ulFreeHead;
+                            pShard->ulFreeHead = ulReservedIdx;
+                            ulReservedIdx = INVALID_INDEX;
+                        }
+                    }
+
                     // Drop the pushlock immediately before executing arbitrary destructors or releases
                     ExReleasePushLockExclusive(&pShard->lockPush);
                     KeLeaveCriticalRegion();
@@ -915,20 +1167,23 @@ public:
                     }
 
                     // Handle the unused, pre-allocated node completely outside the critical section
-                    if (ulReservedIdx != INVALID_INDEX)
+                    if constexpr (!kTrivialKeyDtor)
                     {
-                        // Destruct the out-of-lock duplicate key because we didn't end up using it
-                        pShard->pNodes[ulReservedIdx].tKey.~TKey();
+                        if (ulReservedIdx != INVALID_INDEX)
+                        {
+                            // Destruct the out-of-lock duplicate key because we didn't end up using it
+                            pShard->pNodes[ulReservedIdx].GetKey().~TKey();
 
-                        // Relock briefly to return the clean node to the FreeList
-                        KeEnterCriticalRegion();
-                        ExAcquirePushLockExclusive(&pShard->lockPush);
+                            // Relock briefly to return the clean node to the FreeList
+                            KeEnterCriticalRegion();
+                            ExAcquirePushLockExclusive(&pShard->lockPush);
 
-                        pShard->pNodes[ulReservedIdx].ulHashNext = pShard->ulFreeHead;
-                        pShard->ulFreeHead = ulReservedIdx;
+                            pShard->pNodes[ulReservedIdx].ulHashNext = pShard->ulFreeHead;
+                            pShard->ulFreeHead = ulReservedIdx;
 
-                        ExReleasePushLockExclusive(&pShard->lockPush);
-                        KeLeaveCriticalRegion();
+                            ExReleasePushLockExclusive(&pShard->lockPush);
+                            KeLeaveCriticalRegion();
+                        }
                     }
 
                     return (Action == AddAction::ReplaceIfExists) ? TRUE : FALSE;
@@ -938,7 +1193,8 @@ public:
             }
 
             // 2. Cache Miss - Procure a new node
-            UINT32 ulTargetIdx = INVALID_INDEX;
+            UINT32  ulTargetIdx   = INVALID_INDEX;
+            TValue* pEvictedValue = NULL;
 
             if (ulReservedIdx != INVALID_INDEX)
             {
@@ -948,23 +1204,31 @@ public:
                 
                 pShard->ulActiveCount = pShard->ulActiveCount + 1;
             }
-            else if (pShard->ulFreeHead != INVALID_INDEX)
+            else if (pShard->ulFreeHead != INVALID_INDEX) [[likely]]
             {
                 // Fast Path B: Cache has unused capacity. Pop from the Free List.
                 ulTargetIdx        = pShard->ulFreeHead;
                 pShard->ulFreeHead = pShard->pNodes[ulTargetIdx].ulHashNext;
 
-                // Drop the pushlock completely before executing the TKey copy constructor
-                ExReleasePushLockExclusive(&pShard->lockPush);
-                KeLeaveCriticalRegion();
+                if constexpr (kTrivialKeyCopy)
+                {
+                    // Small trivial copy executes in-place under the existing lock (1 lock, 1 scan)
+                    new (pShard->pNodes[ulTargetIdx].KeyStorage) TKey(tKey);
+                    pShard->ulActiveCount = pShard->ulActiveCount + 1;
+                }
+                else
+                {
+                    // Drop the pushlock completely before executing a non-trivial or large TKey copy
+                    ExReleasePushLockExclusive(&pShard->lockPush);
+                    KeLeaveCriticalRegion();
 
-                new (&pShard->pNodes[ulTargetIdx].tKey) TKey(tKey);
-                
-                ulReservedIdx = ulTargetIdx;
+                    new (pShard->pNodes[ulTargetIdx].KeyStorage) TKey(tKey);
+                    ulReservedIdx = ulTargetIdx;
 
-                continue;
+                    continue;
+                }
             }
-            else
+            else [[unlikely]]
             {
                 // Slow Path: Cache is full. Evict the LRU Tail.
                 ulTargetIdx = pShard->ulLruTail;
@@ -978,14 +1242,13 @@ public:
 
                     if (KeGetCurrentIrql() == PASSIVE_LEVEL)
                     {
-                        // Yield to the OS scheduler to let preempted threads finish Release()
+                        // Yield timeslice immediately without waiting for a 15.6ms timer tick
                         LARGE_INTEGER yieldTimeout;
-                        yieldTimeout.QuadPart = -10000; // 1 millisecond relative delay
+                        yieldTimeout.QuadPart = 0;
                         KeDelayExecutionThread(KernelMode, FALSE, &yieldTimeout);
                     }
                     else
                     {
-                        // At APC_LEVEL, blocking via KeDelayExecutionThread is not permitted
                         YieldProcessor();
                     }
 
@@ -995,53 +1258,60 @@ public:
                 RemoveFromHashChain(pShard, ulTargetIdx);
                 UnlinkLru(pShard, ulTargetIdx);
 
-                TValue* pEvictedValue = pShard->pNodes[ulTargetIdx].pValue;
+                pEvictedValue = pShard->pNodes[ulTargetIdx].pValue;
 
-                // Clear Value first to hide this node from concurrent Lookups
-                pShard->pNodes[ulTargetIdx].pValue = NULL;                
-                pShard->ulActiveCount = pShard->ulActiveCount - 1;
-
-                ExReleasePushLockExclusive(&pShard->lockPush);
-                KeLeaveCriticalRegion();
-
-                // Destruct Key and Value OUTSIDE the lock to prevent deadlocks
-                pShard->pNodes[ulTargetIdx].tKey.~TKey();
-
-                if (pEvictedValue) [[likely]]
+                if constexpr (kTrivialKeyDtor && kTrivialKeyCopy)
                 {
-                    pEvictedValue->Release();
+                    // Repurpose slot in-place under the existing lock (ulActiveCount net delta is 0);
+                    // Step 3 links the new entry and drops the lock before calling pEvictedValue->Release().
+                    new (pShard->pNodes[ulTargetIdx].KeyStorage) TKey(tKey);
                 }
+                else
+                {
+                    // Clear Value first to hide this node from concurrent Lookups
+                    pShard->pNodes[ulTargetIdx].pValue = NULL;                
+                    pShard->ulActiveCount = pShard->ulActiveCount - 1;
 
-                // Construct and initialize key copy completely outside of the pushlock constraint
-                new (&pShard->pNodes[ulTargetIdx].tKey) TKey(tKey);
-                
-                ulReservedIdx = ulTargetIdx;
+                    ExReleasePushLockExclusive(&pShard->lockPush);
+                    KeLeaveCriticalRegion();
 
-                continue;
+                    // Destruct Key and Value OUTSIDE the lock to prevent deadlocks
+                    pShard->pNodes[ulTargetIdx].GetKey().~TKey();
+
+                    if (pEvictedValue) [[likely]]
+                    {
+                        pEvictedValue->Release();
+                    }
+
+                    // Construct and initialize key copy completely outside of the pushlock constraint
+                    new (pShard->pNodes[ulTargetIdx].KeyStorage) TKey(tKey);
+                    ulReservedIdx = ulTargetIdx;
+
+                    continue;
+                }
             }
 
             // 3. Set metadata FIRST and only link the node LAST to prevent 
             // Lookup() from seeing an inconsistent or half-constructed node.
-            // Due to the loop unrolling, it is mathematically guaranteed the key is constructed here.
             pShard->pNodes[ulTargetIdx].ullHash = ullHash;
-            
-            // Value is assigned AFTER the Key is fully constructed.
-            pShard->pNodes[ulTargetIdx].pValue = pInValue;
-            
-            if (pInValue) [[likely]]
-            {
-                pInValue->AddRef();
-            }
+            pShard->pNodes[ulTargetIdx].pValue  = pInValue;
+            pInValue->AddRef();
 
             // Link into the hash chain and LRU MRU list ONLY after the node 
             // is completely ready for a Lookup() thread to find.
             pShard->pNodes[ulTargetIdx].ulHashNext = pShard->pulBuckets[ulBucketIdx];
-            pShard->pulBuckets[ulBucketIdx] = ulTargetIdx;
+            pShard->pulBuckets[ulBucketIdx]        = ulTargetIdx;
 
             PushMru(pShard, ulTargetIdx);
 
             ExReleasePushLockExclusive(&pShard->lockPush);
             KeLeaveCriticalRegion();
+
+            // Release evicted payload strictly outside the pushlock (single-lock eviction path)
+            if (pEvictedValue) [[unlikely]]
+            {
+                pEvictedValue->Release();
+            }
 
             if (ppOutExistingValue != NULL) [[unlikely]]
             {
@@ -1094,7 +1364,10 @@ public:
         Shard* pShard     = &m_pShards[ulShardIdx];
 
         UINT32 ulBucketIdx = (UINT32)(ullHash & pShard->ulBucketMask);
-        
+
+        // Overlap bucket head DRAM/L3 fetch with the out-of-line push-lock acquire
+        CACHE_PREFETCH(&pShard->pulBuckets[ulBucketIdx]);
+
         // Exclusive lock acquisition
         KeEnterCriticalRegion();
         ExAcquirePushLockExclusive(&pShard->lockPush);
@@ -1107,12 +1380,13 @@ public:
             // latency while the CPU performs the Key comparison.
             UINT32 ulNext = pShard->pNodes[ulCurr].ulHashNext;
 
-            if (ulNext != INVALID_INDEX) [[likely]]
+            if (ulNext != INVALID_INDEX) [[unlikely]]
             {
                 CACHE_PREFETCH(&pShard->pNodes[ulNext]);
             }
 
-            if (pShard->pNodes[ulCurr].ullHash == ullHash && pShard->pNodes[ulCurr].tKey == tKey) [[likely]]
+            if (pShard->pNodes[ulCurr].ullHash == ullHash &&
+                static_cast<const TKey&>(pShard->pNodes[ulCurr].GetKey()) == tKey) [[likely]]
             {
                 TValue* pVal = pShard->pNodes[ulCurr].pValue;
                 pVal->AddRef();
@@ -1150,6 +1424,8 @@ public:
     // Remove
     // Manually purges a key from the cache. The node is completely detached,
     // destructed outside the lock, and then pushed to the FreeHead stack.
+    // For trivially destructible keys, the node returns to FreeHead before
+    // unlocking to eliminate a second push-lock acquisition.
     // ------------------------------------------------------------------------    
     BOOLEAN Remove(_In_ const TKey& __restrict tKey) noexcept
     {
@@ -1168,6 +1444,9 @@ public:
 
         UINT32 ulBucketIdx = (UINT32)(ullHash & pShard->ulBucketMask);
 
+        // Overlap bucket head DRAM/L3 fetch with the out-of-line push-lock acquire
+        CACHE_PREFETCH(&pShard->pulBuckets[ulBucketIdx]);
+
         KeEnterCriticalRegion();
         ExAcquirePushLockExclusive(&pShard->lockPush);
 
@@ -1176,7 +1455,8 @@ public:
 
         while (ulCurr != INVALID_INDEX)
         {
-            if (pShard->pNodes[ulCurr].ullHash == ullHash && pShard->pNodes[ulCurr].tKey == tKey) [[likely]]
+            if (pShard->pNodes[ulCurr].ullHash == ullHash &&
+                static_cast<const TKey&>(pShard->pNodes[ulCurr].GetKey()) == tKey) [[likely]]
             {
                 if (ulPrev == INVALID_INDEX)
                 {
@@ -1194,26 +1474,43 @@ public:
                 pShard->pNodes[ulCurr].pValue = NULL;
                 pShard->ulActiveCount = pShard->ulActiveCount - 1;
 
-                ExReleasePushLockExclusive(&pShard->lockPush);
-                KeLeaveCriticalRegion();
-
-                // Destruct actual key and payload OUTSIDE lock
-                pShard->pNodes[ulCurr].tKey.~TKey();
-
-                if (pValueToRelease) [[likely]]
+                if constexpr (kTrivialKeyDtor)
                 {
-                    pValueToRelease->Release();
+                    // Return node to FreeList before unlocking (1 push-lock total)
+                    pShard->pNodes[ulCurr].ulHashNext = pShard->ulFreeHead;
+                    pShard->ulFreeHead = ulCurr;
+
+                    ExReleasePushLockExclusive(&pShard->lockPush);
+                    KeLeaveCriticalRegion();
+
+                    if (pValueToRelease) [[likely]]
+                    {
+                        pValueToRelease->Release();
+                    }
                 }
+                else
+                {
+                    ExReleasePushLockExclusive(&pShard->lockPush);
+                    KeLeaveCriticalRegion();
 
-                // Relock to push the clean node to the FreeList
-                KeEnterCriticalRegion();
-                ExAcquirePushLockExclusive(&pShard->lockPush);
+                    // Destruct actual key and payload OUTSIDE lock
+                    pShard->pNodes[ulCurr].GetKey().~TKey();
 
-                pShard->pNodes[ulCurr].ulHashNext = pShard->ulFreeHead;
-                pShard->ulFreeHead = ulCurr;
+                    if (pValueToRelease) [[likely]]
+                    {
+                        pValueToRelease->Release();
+                    }
 
-                ExReleasePushLockExclusive(&pShard->lockPush);
-                KeLeaveCriticalRegion();
+                    // Relock to push the clean node to the FreeList
+                    KeEnterCriticalRegion();
+                    ExAcquirePushLockExclusive(&pShard->lockPush);
+
+                    pShard->pNodes[ulCurr].ulHashNext = pShard->ulFreeHead;
+                    pShard->ulFreeHead = ulCurr;
+
+                    ExReleasePushLockExclusive(&pShard->lockPush);
+                    KeLeaveCriticalRegion();
+                }
 
                 return TRUE;
             }
@@ -1232,14 +1529,20 @@ public:
     // Yielding Batch Trim
     // Evicts LRU items to maintain healthy shard capacities. 
     //
-    // - Watermark Mode (Count = 0): Uses lock-free atomic reads to bypass 
-    //   healthy shards in O(1). Only triggers if a shard exceeds 90% capacity, 
-    //   trimming it down to 85% to prevent eviction thrashing.
+    // - Watermark Mode (Count = 0, Force = FALSE): Uses lock-free reads to
+    //   bypass healthy shards in O(1). Only triggers if a shard exceeds 90%
+    //   capacity, trimming it down to 85% (capped at ulCapacity per shard to
+    //   prevent livelock under heavy concurrent Add() traffic).
     // 
-    // - Yielding Execution: To prevent starving foreground I/O threads, the 
-    //   critical section is scope-locked for *each individual node* evicted. 
-    //   All Key destruction and Value Release() calls occur entirely outside 
-    //   the lock.
+    // - Full Flush Mode (Count = 0, Force = TRUE): Evicts up to ulCapacity
+    //   active items per shard across all shards.
+    //
+    // - Bounded Fair Eviction (Count > 0): Uses a rotating shard cursor and
+    //   floor-divided quotas to spread eviction evenly across all shards.
+    // 
+    // - Yielding Execution: Drops the push-lock before every Key destruction
+    //   and Value Release(). Trivial keys use 1 lock/item; non-trivial keys
+    //   batch returning the previous node with detaching the next (K+1 locks).
     // ------------------------------------------------------------------------
     SIZE_T Trim(_In_ SIZE_T  szCount = 0,
                 _In_ BOOLEAN bForce  = FALSE) noexcept
@@ -1251,97 +1554,159 @@ public:
             return 0;
         }
 
-        // If Count is 0, we enter "Watermark Mode" where the cache autonomously 
-        // cleans itself down to a healthy percentage. Otherwise, we trim a specific number.
-        BOOLEAN bTrimToWatermark = (szCount == 0);
-        SIZE_T  uTotalTrimmed    = 0;
+        const BOOLEAN bTrimToWatermark = (szCount == 0);
+        SIZE_T        uTotalTrimmed    = 0;
 
-        for (ULONG ulIdx = 0; ulIdx < m_ulShardCount; ++ulIdx)
+        // Rotate starting shard on bounded Trim() calls so repeated calls never bias Shard 0
+        const ULONG ulStartShard = 
+            bTrimToWatermark ? 0 : (static_cast<ULONG>(InterlockedExchangeAdd(&m_pShards[0].lTrimCursor,
+                                                                              static_cast<LONG>(szCount & (m_ulShardCount - 1)))) &
+                                                                              (m_ulShardCount - 1));
+
+        while (TRUE)
         {
-            Shard* pShard = &m_pShards[ulIdx];
+            const SIZE_T uTrimmedBeforePass = uTotalTrimmed;
+            const SIZE_T uRemaining         = bTrimToWatermark ? 0 : (szCount - uTotalTrimmed);
+            const SIZE_T uQuotient          = uRemaining / m_ulShardCount;
+            const SIZE_T uBoundedShardQuota = (uQuotient > 1) ? uQuotient : 1;
 
-            // Define proportional watermarks based on the specific shard's capacity.
-            // High Watermark (90%): The threshold where background trimming activates.
-            // Low Watermark (85%): The target threshold we trim down to.
-            // This 5% gap prevents "trim thrashing" (constantly trimming 1 item at 90%).
-            SIZE_T uHighWatermark = (static_cast<SIZE_T>(pShard->ulCapacity) * 90) / 100;
-            SIZE_T uLowWatermark  = (static_cast<SIZE_T>(pShard->ulCapacity) * 85) / 100;
-
-            if (!bForce) [[likely]]
+            for (ULONG ulOffset = 0; ulOffset < m_ulShardCount; ++ulOffset)
             {
-                if (pShard->ulActiveCount < uHighWatermark) [[likely]]
+                Shard* pShard = &m_pShards[(ulStartShard + ulOffset) & (m_ulShardCount - 1)];
+
+                // Cap per-shard work to ulCapacity in watermark/flush mode to prevent
+                // livelock if concurrent Add() keeps a hot shard continuously full.
+                const SIZE_T uShardQuota = bTrimToWatermark ? static_cast<SIZE_T>(pShard->ulCapacity) : uBoundedShardQuota;
+
+                // Define proportional watermarks based on the specific shard's capacity.
+                // High Watermark (90%): The threshold where background trimming activates.
+                // Low Watermark (85%): The target threshold we trim down to.
+                const SIZE_T uHighWatermark = (static_cast<UINT64>(pShard->ulCapacity) * 90) / 100;
+                SIZE_T       uLowWatermark  = (static_cast<UINT64>(pShard->ulCapacity) * 85) / 100;
+
+                // Preserve at least a 1-item hysteresis band for capacities 11..13
+                if (uLowWatermark >= uHighWatermark && uHighWatermark > 0)
+                {
+                    uLowWatermark = uHighWatermark - 1;
+                }
+
+                if (!bForce && pShard->ulActiveCount < uHighWatermark) [[likely]]
                 {
                     continue;
                 }
-            }
 
-            while (pShard->ulActiveCount > 0 &&
-                   (bForce || pShard->ulActiveCount > uLowWatermark) &&
-                   (bTrimToWatermark || uTotalTrimmed < szCount))
-            {
-                KeEnterCriticalRegion();
-                ExAcquirePushLockExclusive(&pShard->lockPush);
+                SIZE_T uTrimmedInShard = 0;
+                UINT32 ulPendingFree   = INVALID_INDEX; // Deferred FreeList return for non-trivial TKey
 
-                if (pShard->ulActiveCount > 0 &&
-                    (bForce || pShard->ulActiveCount > uLowWatermark)) [[likely]]
+                while (uTrimmedInShard < uShardQuota &&
+                       (bTrimToWatermark || uTotalTrimmed < szCount))
                 {
-                    UINT32 ulTargetIdx = pShard->ulLruTail;
-
-                    if (ulTargetIdx != INVALID_INDEX) [[likely]]
+                    const UINT32 ulActive = pShard->ulActiveCount;
+                    if (ulActive == 0 || (!bForce && ulActive <= uLowWatermark))
                     {
-                        // Traverse backwards up the LRU chain to prefetch the 
-                        // node that will become the NEW tail on the next loop.
-                        UINT32 ulNextTail = pShard->pNodes[ulTargetIdx].ulLruPrev;
+                        break;
+                    }
 
-                        // Issue a software prefetch to the CPU. While we are busy 
-                        // doing the math to detach the current tail
-                        if (ulNextTail != INVALID_INDEX) [[likely]]
+                    KeEnterCriticalRegion();
+                    ExAcquirePushLockExclusive(&pShard->lockPush);
+
+                    // For non-trivial TKey, return previous cleaned node inside this lock (K+1 vs 2K locks)
+                    if constexpr (!kTrivialKeyDtor)
+                    {
+                        if (ulPendingFree != INVALID_INDEX)
                         {
-                            CACHE_PREFETCH(&pShard->pNodes[ulNextTail]);
+                            pShard->pNodes[ulPendingFree].ulHashNext = pShard->ulFreeHead;
+                            pShard->ulFreeHead = ulPendingFree;
+                            ulPendingFree      = INVALID_INDEX;
                         }
+                    }
 
-                        RemoveFromHashChain(pShard, ulTargetIdx);
-                        UnlinkLru(pShard, ulTargetIdx);
+                    const UINT32 ulLockedActive = pShard->ulActiveCount;
+                    if (ulLockedActive > 0 && (bForce || ulLockedActive > uLowWatermark)) [[likely]]
+                    {
+                        UINT32 ulTargetIdx = pShard->ulLruTail;
 
-                        TValue* pValueToRelease = pShard->pNodes[ulTargetIdx].pValue;
-
-                        pShard->pNodes[ulTargetIdx].pValue = NULL;                        
-                        pShard->ulActiveCount = pShard->ulActiveCount - 1;
-
-                        ExReleasePushLockExclusive(&pShard->lockPush);
-                        KeLeaveCriticalRegion();
-
-                        // Deferred destruction logic
-                        pShard->pNodes[ulTargetIdx].tKey.~TKey();
-
-                        if (pValueToRelease) [[likely]]
+                        if (ulTargetIdx != INVALID_INDEX) [[likely]]
                         {
-                            pValueToRelease->Release();
-                        }
+                            // Prefetch the node that will become the NEW tail on the next loop
+                            UINT32 ulNextTail = pShard->pNodes[ulTargetIdx].ulLruPrev;
+                            if (ulNextTail != INVALID_INDEX) [[likely]]
+                            {
+                                CACHE_PREFETCH(&pShard->pNodes[ulNextTail]);
+                            }
 
-                        // Relock to return node to FreeList
+                            RemoveFromHashChain(pShard, ulTargetIdx);
+                            UnlinkLru(pShard, ulTargetIdx);
+
+                            TValue* pValueToRelease = pShard->pNodes[ulTargetIdx].pValue;
+
+                            pShard->pNodes[ulTargetIdx].pValue = NULL;                        
+                            pShard->ulActiveCount = ulLockedActive - 1;
+
+                            if constexpr (kTrivialKeyDtor)
+                            {
+                                // Return node to FreeList before unlocking (1 lock per item)
+                                pShard->pNodes[ulTargetIdx].ulHashNext = pShard->ulFreeHead;
+                                pShard->ulFreeHead = ulTargetIdx;
+
+                                ExReleasePushLockExclusive(&pShard->lockPush);
+                                KeLeaveCriticalRegion();
+
+                                if (pValueToRelease) [[likely]]
+                                {
+                                    pValueToRelease->Release();
+                                }
+                            }
+                            else
+                            {
+                                ExReleasePushLockExclusive(&pShard->lockPush);
+                                KeLeaveCriticalRegion();
+
+                                pShard->pNodes[ulTargetIdx].GetKey().~TKey();
+
+                                if (pValueToRelease) [[likely]]
+                                {
+                                    pValueToRelease->Release();
+                                }
+
+                                ulPendingFree = ulTargetIdx;
+                            }
+
+                            uTrimmedInShard++;
+                            uTotalTrimmed++;
+                            continue;
+                        }
+                    }
+
+                    ExReleasePushLockExclusive(&pShard->lockPush);
+                    KeLeaveCriticalRegion();
+
+                    break;
+                }
+
+                // Return the final pending node for non-trivial TKey
+                if constexpr (!kTrivialKeyDtor)
+                {
+                    if (ulPendingFree != INVALID_INDEX)
+                    {
                         KeEnterCriticalRegion();
                         ExAcquirePushLockExclusive(&pShard->lockPush);
 
-                        pShard->pNodes[ulTargetIdx].ulHashNext = pShard->ulFreeHead;
-                        pShard->ulFreeHead = ulTargetIdx;
+                        pShard->pNodes[ulPendingFree].ulHashNext = pShard->ulFreeHead;
+                        pShard->ulFreeHead = ulPendingFree;
 
                         ExReleasePushLockExclusive(&pShard->lockPush);
                         KeLeaveCriticalRegion();
-
-                        uTotalTrimmed++;
-
-                        continue;
                     }
                 }
 
-                ExReleasePushLockExclusive(&pShard->lockPush);
-                KeLeaveCriticalRegion();
-
-                break;
+                if (!bTrimToWatermark && uTotalTrimmed >= szCount)
+                {
+                    return uTotalTrimmed;
+                }
             }
 
-            if (!bTrimToWatermark && uTotalTrimmed >= szCount)
+            if (bTrimToWatermark || uTotalTrimmed >= szCount || uTotalTrimmed == uTrimmedBeforePass)
             {
                 break;
             }
@@ -1360,16 +1725,18 @@ public:
     // the atomic overhead and NUMA interconnect traffic associated with 
     // managing a shared reader count. 
     // 
-    // WARNING: The callback is invoked at <= APC_LEVEL while holding an        
-    // EXCLUSIVE lock on the current shard. The callback MUST NOT attempt 
-    // to modify the table (Add/Remove/Trim) to prevent recursive deadlocks.    
-    // 
-    // I/O EXCEPTION: Heavy blocking I/O (e.g., FltWriteFile, ZwWriteFile) is 
-    // strictly forbidden during live, concurrent driver operation. However, 
-    // it is perfectly safe to perform synchronous disk I/O directly inside 
-    // the callback ONLY if the table is being enumerated during a fully 
-    // quiesced teardown phase (such as DriverUnload or InstanceTeardown) 
-    // where no concurrent threads are accessing the cache.
+    // WARNING: The callback is invoked at <= APC_LEVEL inside a Critical Region
+    // (normal kernel APCs disabled) while holding a non-recursive EXCLUSIVE
+    // push lock on the current shard:
+    // - The callback MUST NOT invoke ANY method on this CLruHashTable (Lookup,
+    //   Add, Remove, Trim, or nested Enumerate) to prevent immediate self-deadlock.
+    // - Do NOT issue synchronous file I/O (FltCreateFile, FltWriteFile,
+    //   ZwWriteFile) directly inside the callback—even during quiesced teardown—
+    //   because disabled normal kernel APCs can deadlock on IoRaiseHardError or
+    //   APC-dependent filesystem operations. Instead, AddRef() items inside the
+    //   callback and perform I/O after Enumerate() returns.
+    // - The TValue* passed to Callback is borrowed and valid only while the
+    //   callback runs; call pValue->AddRef() if retaining it past return.
     // ------------------------------------------------------------------------    
     template <typename TCallback>
     VOID Enumerate(_In_ const TCallback& __restrict Callback) const noexcept
@@ -1402,7 +1769,7 @@ public:
                 }
 
                 // The callback should return FALSE to abort the enumeration early
-                if (!Callback(static_cast<const TKey&>(pShard->pNodes[ulCurr].tKey), pShard->pNodes[ulCurr].pValue)) [[unlikely]]
+                if (!Callback(static_cast<const TKey&>(pShard->pNodes[ulCurr].GetKey()), pShard->pNodes[ulCurr].pValue)) [[unlikely]]
                 {
                     ExReleasePushLockExclusive(&pShard->lockPush);
                     KeLeaveCriticalRegion();

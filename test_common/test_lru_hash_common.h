@@ -276,7 +276,7 @@ public:
 
 struct Hasher64Bit
 {
-    static inline uint64_t ComputeHash(const uint64_t& Key)
+    static inline uint64_t ComputeHash(const uint64_t& Key) noexcept
     {
         uint64_t z = Key + 0x9e3779b97f4a7c15ULL;
         z ^= (z >> 33);
@@ -298,7 +298,7 @@ struct Hasher64Bit
 
 struct DegradedHasher
 {
-    static inline uint64_t ComputeHash(const uint64_t& tKey)
+    static inline uint64_t ComputeHash(const uint64_t& tKey) noexcept
     {
         (void)tKey;
 
