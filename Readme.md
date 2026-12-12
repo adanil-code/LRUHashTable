@@ -14,12 +14,12 @@ Concurrent LRU Hash Table optimized for:
 
 ## Table of Contents
 1. [The Problem: The Standard Library Bottleneck](#the-problem-the-standard-library-bottleneck)
-2. [The Solution: Core Architecture & Algorithms](#the-solution-core-architecture--algorithms)
-3. [Benchmarks & Scaling Performance](#benchmarks--scaling-performance)
+2. [Quick Start & API Reference](#quick-start--api-reference)
+3. [The Solution: Core Architecture & Algorithms](#the-solution-core-architecture--algorithms)
+4. [Benchmarks & Scaling Performance](#benchmarks--scaling-performance)
    * [User-Mode Performance (Windows & Linux)](#user-mode-performance-windows--linux)
    * [Windows Kernel-Mode Performance (Driver VM on i7-8086K)](#windows-kernel-mode-performance-driver-vm-on-i7-8086k)
-4. [When This Table May Not Be the Best Fit](#when-this-table-may-not-be-the-best-fit)
-5. [Quick Start API Overview](#quick-start-api-overview)
+5. [When This Table May Not Be the Best Fit](#when-this-table-may-not-be-the-best-fit)
 6. [Project Structure](#project-structure)
 7. [Building test code](#building-test-code)
 8. [Conclusion & Future Hardware Extrapolation](#conclusion--future-hardware-extrapolation)
@@ -59,6 +59,148 @@ modern high-core-count CPUs:
 2. **Pointer Chasing:** Node traversal across the heap destroys L1/L2 cache locality.
 3. **Allocator Overhead:** Every insertion/eviction triggers heap allocation/deallocation (`new`/`delete`), resulting in memory fragmentation and OS-level lock stalls.
 4. **False Sharing:** Unaligned memory structures cause adjacent CPU cores to invalidate each other's L1 cache lines, silently destroying performance.
+
+---
+
+## Quick Start & API Reference
+
+### Quick Start (User Mode)
+
+```cpp
+#include <atomic>
+#include <chrono>
+#include <cstdint>
+#include <thread>
+#include "lru_hash_table.h"
+
+struct MyHasher
+{
+    // Unless keys are already uniformly distributed, use a real hash function
+    // rather than returning `key` directly (or std::hash<uint64_t>, which is
+    // a no-op on GCC/Clang) to avoid hash collisions on aligned or strided keys.
+    // SplitMix64 below works well for 64-bit integers/pointers; for strings or
+    // byte buffers, see um/lru_string_key.h or use WyHash / xxHash3.
+    static uint64_t ComputeHash(uint64_t key) noexcept
+    {
+        key ^= key >> 30;
+        key *= 0xbf58476d1ce4e5b9ULL;
+        key ^= key >> 27;
+        key *= 0x94d049bb133111ebULL;
+        key ^= key >> 31;
+        return key;
+    }
+};
+
+struct RefCountedPayload
+{
+    uint64_t              Data;
+    std::atomic<uint32_t> RefCount{ 1 }; // Creator owns 1 initial reference
+
+    explicit RefCountedPayload(uint64_t data) noexcept : Data(data) {}
+
+    void AddRef() noexcept
+    {
+        RefCount.fetch_add(1, std::memory_order_relaxed);
+    }
+
+    void Release() noexcept
+    {
+        if (RefCount.fetch_sub(1, std::memory_order_release) == 1)
+        {
+            std::atomic_thread_fence(std::memory_order_acquire);
+            delete this;
+        }
+    }
+};
+
+int main()
+{
+    // 1. Initialization (capacity 1M, 25% LRU Promotion Safe-Zone)
+    using CustomTable = LruHashTable<uint64_t, RefCountedPayload, MyHasher>;
+    CustomTable table;
+
+    if (!table.Initialize(1'000'000, 25))
+    {
+        return 1; // handle allocation failure
+    }
+
+    // 2. Optional background trimming (keeps foreground inserts hitting free nodes)
+    std::atomic<bool> stopTrim{ false };
+    std::thread trimThread([&table, &stopTrim]()
+    {
+        while (!stopTrim.load(std::memory_order_acquire))
+        {
+            // Fairly evicts up to 5000 LRU items across shards (using rotating TrimCursor),
+            // targeting ONLY shards exceeding the 90% high-watermark down to 85%.
+            (void)table.Trim(5000);
+            std::this_thread::sleep_for(std::chrono::milliseconds(350));
+        }
+    });
+
+    const uint64_t key = 0xDEADBEEFULL;
+
+    // 3. Insertion (KeepIfExists by default; use AddAction::ReplaceIfExists to upsert)
+    RefCountedPayload* payload  = new RefCountedPayload(42ULL);
+    RefCountedPayload* existing = nullptr;
+
+    if (!table.Add(key, payload, &existing, AddAction::KeepIfExists) && existing != nullptr)
+    {
+        // Key already existed; caller owns the returned reference and MUST release it
+        existing->Release();
+    }
+
+    payload->Release(); // Drop creator's local reference (table now owns the entry)
+
+    // 4. Lookup
+    RefCountedPayload* out = nullptr;
+    if (table.Lookup(key, out))
+    {
+        (void)out->Data; // Use the payload...
+        out->Release();  // MUST release when done
+    }
+
+    // 5. Removal
+    (void)table.Remove(key);
+
+    // Quiesce background workers BEFORE table destruction / Cleanup()
+    stopTrim.store(true, std::memory_order_release);
+    trimThread.join();
+
+    return 0;
+}
+```
+
+### API Reference
+
+**Class Templates:**
+* User Mode (`um/lru_hash_table.h`): `template <typename TKey, typename TValue, typename THasher, typename TAllocator = DefaultNumaAllocator, typename TSpinWaitPolicy = AdaptiveSpinPolicy> class LruHashTable`
+* Kernel Mode (`km/LRUHashTable.h`): `template <typename TKey, typename TValue, typename THasher> class CLruHashTable`
+* **Ownership & Lifecycle:** Copy construction/assignment is deleted (`= delete`); move construction/assignment is supported (`noexcept`).
+
+**Type Contracts (Enforced via `static_assert`):**
+* **`TKey`:** `noexcept` copy-constructible and `noexcept` destructible (plus `noexcept` `operator==` in UM). Small trivial keys (`<= 64 B`) automatically use single-lock fast paths.
+* **`TValue`:** Passed as non-null `TValue*`; must implement thread-safe `noexcept` `AddRef()` and `Release()` (with acquire/release atomic barriers in `Release()`).
+* **`THasher`:** Must provide `static uint64_t ComputeHash(const TKey&) noexcept` (`UINT64` in KM).
+* **`TAllocator` / `TSpinWaitPolicy` (UM Optional):** Custom NUMA allocator (`GetValidNodes`, `Allocate`, `noexcept Free`) and spinlock backoff policy (`AdaptiveSpinPolicy` default, or `ExponentialBackoffPolicy`).
+
+**Enum:**
+* `AddAction`:
+  * `KeepIfExists` *(default)* — Thread-safe *Get-Or-Add*; leaves an existing entry untouched and returns `false` (`FALSE`).
+  * `ReplaceIfExists` — *Upsert*; overwrites the existing `TValue*` (releasing the old value out-of-lock unless transferred via `OutExistingValue`) and returns `true` (`TRUE`).
+
+**Methods:**
+
+| Method | Constraints / Notes | Description |
+| :--- | :--- | :--- |
+| `Initialize(TotalEntries, PromotionThreshold = 0)` | Single-threaded; `[[nodiscard]]`; KM `<= APC_LEVEL` | Pre-allocates contiguous per-NUMA-node Mega-Blocks and shards. `PromotionThreshold` (`0–100`) sets the lazy LRU Safe Zone (`0` = strict LRU, `100` = FIFO). Returns `bool` (UM) / `NTSTATUS` (KM). |
+| `Cleanup()` | Caller must quiesce all threads; KM `<= APC_LEVEL` | Destroys all active keys, releases all `TValue` references, and frees all Mega-Blocks in two passes. Invoked automatically by destructor. |
+| `Add(Key, InValue, OutExistingValue = nullptr, Action = AddAction::KeepIfExists)` | Hot path; `[[nodiscard]]`; KM `<= APC_LEVEL` | O(1) insert/upsert with inline LRU eviction when full. Calls `InValue->AddRef()` on store; releases evicted/replaced values out-of-lock. On collision, non-null `OutExistingValue` receives an owning ref (**caller must `Release()`**); set to `nullptr` on fresh insert or failure. |
+| `Lookup(Key, OutValue)` | Hot path; `[[nodiscard]]`; KM `<= APC_LEVEL` | O(1) lookup with lazy MRU promotion when age `>= ThresholdAge`. On hit, increments `OutValue->AddRef()` under the lock (**caller must `Release()`**). Sets `OutValue = nullptr` on miss. Returns `bool` (UM) / `BOOLEAN` (KM). |
+| `Remove(Key)` | Hot path; KM `<= APC_LEVEL` | Detaches and removes `Key`, destroying `TKey` and calling `TValue->Release()` out-of-lock. Returns `true`/`TRUE` if removed, `false`/`FALSE` if not found. |
+| `Trim(Count = 0, Force = false)` | Background / idle path; KM `<= APC_LEVEL` | Yielding LRU eviction (drops lock before every `Release()`). `Count == 0, Force == false`: trims shards `>= 90%` down to `85%`. `Count == 0, Force == true`: flushes active items across shards. `Count > 0`: fairly evicts up to `Count` items via rotating `TrimCursor`. Returns items evicted. |
+| `Enumerate(Callback) const` | Exclusive non-recursive shard lock; KM `<= APC_LEVEL` | Iterates MRU → LRU across shards, invoking `Callback(const TKey&, TValue*)` (return `false`/`FALSE` to stop early). `TValue*` is borrowed (`AddRef()` to retain). **Do not call any table method inside `Callback` (self-deadlock); in KM, do not issue synchronous file I/O inside `Callback` (Critical Region active).** |
+| `GetTotalItemCount() const` | Lock-free telemetry; `[[nodiscard]]` | Returns an approximate snapshot of active items via relaxed atomic reads across all shards (`0` if uninitialized). |
+| `GetTotalMemoryUsage() const` | Lock-free telemetry; `[[nodiscard]]` | Returns total allocated bytes across all NUMA Mega-Blocks and shard metadata (`0` if uninitialized). |
 
 ---
 
@@ -366,14 +508,9 @@ The native Windows kernel implementation (`km/LRUHashTable.h`, using `EX_PUSH_LO
 * **Windows User-Mode:** Run `test_um` compiled with Microsoft Visual Studio 2026 (`AdaptiveSpinPolicy`).
 * **Linux User-Mode:** Run `test_um` on Ubuntu 26.04.1 LTS (8 vCPUs on i7-8086K) compiled with `g++ -O3 -std=c++20` (`AdaptiveSpinPolicy`).
 * **Windows Kernel-Mode:** Deploy and run `test_drv/TestLruDrv.cpp` built with Visual Studio 2026 + WDK 11 on a target Windows system or VM, capturing `[LRU]` output via DebugView / WinDbg.
----
-
-### Reproducing Benchmarks
-* **Windows User-Mode:** Run `test_um` compiled with Microsoft Visual Studio 2026 (`AdaptiveSpinPolicy`).
-* **Linux User-Mode:** Run `test_um` on Ubuntu 26.04.1 LTS (8 vCPUs on i7-8086K) compiled with `g++ -O3 -std=c++20` (`AdaptiveSpinPolicy`).
-* **Windows Kernel-Mode:** Deploy and run `test_drv/TestLruDrv.cpp` built with Visual Studio 2026 + WDK 11 on a target Windows system or VM, capturing `[LRU]` output via DebugView / WinDbg.
 
 ---
+
 ## When This Table May Not Be the Best Fit
 While this architecture excels under heavy concurrent workloads, it is not a silver bullet. In some scenarios, a standard library composition (such as `std::unordered_map` + `std::list`) may be the more appropriate choice:
 
@@ -383,49 +520,7 @@ While this architecture excels under heavy concurrent workloads, it is not a sil
 * **Highly Memory-Constrained Environments:** To achieve zero OS-heap allocations and prevent lock stalls, this table pre-allocates flat "Mega-Blocks" for its entire maximum capacity upfront. (Note: Runtime placement `new` is still executed within these blocks to construct keys). If your environment cannot afford to pre-allocate the maximum potential memory footprint, you must use a traditional node-based container that allocates memory on demand.
 
 ---
-## Quick Start API Overview
-Values must implement an intrusive, thread-safe reference counting interface (`AddRef()` and `Release()` must be declared `noexcept`, with `Release()` using acquire/release atomic barriers). `TKey` copy construction and destruction must also be `noexcept` (in User-Mode, `THasher::ComputeHash()`, `TKey::operator==`, and `TAllocator::Free()` are additionally enforced `noexcept` via `static_assert`). Copy construction of the table is disabled (`= delete`), while move semantics are supported.
 
-```cpp
-// 1. Initialization
-using CustomTable = LruHashTable<uint64_t, RefCountedPayload, MyHasher>;
-CustomTable table;
-
-// Initialize with capacity 1M, and a 25% LRU Promotion Safe-Zone
-table.Initialize(1000000, 25); 
-
-// 2. Proactive Trimming (Optional optimization to maintain flat tail latency)
-// Can be executed during idle periods or scheduled via a lightweight background worker.
-std::jthread trimThread([&table](std::stop_token stoken) 
-{
-    while (!stoken.stop_requested()) 
-    {
-        // Fairly evicts up to 5000 LRU items across shards (using rotating TrimCursor),
-        // targeting ONLY shards exceeding the 90% high-watermark down to 85%.
-        table.Trim(5000); 
-        std::this_thread::sleep_for(std::chrono::milliseconds(350));
-    }
-});
-
-// 3. Insertion
-RefCountedPayload* payload = new RefCountedPayload(data);
-payload->AddRef();
-table.Add(key, payload);
-payload->Release(); // Safely drop local reference
-
-// 4. Lookup
-RefCountedPayload* out = nullptr;
-if (table.Lookup(key, out)) 
-{
-    // Use the payload...
-    out->Release(); // MUST release when done
-}
-
-// 5. Removal
-table.Remove(key);
-```
-
----
 ## Project Structure
 The repository is organized into distinct layers to separate the core hash table logic from the environment-specific wrappers and test suites:
 
@@ -453,6 +548,7 @@ The repository is organized into distinct layers to separate the core hash table
     * `sample_lru_hash.cpp`: User-mode C++ sample showing how to use efficient string-based key with LRU Hash table.
 
 ---
+
 ## Building test code
 ### Linux / macOS
 Requires a C++20 compliant compiler (GCC or Clang).
@@ -474,7 +570,7 @@ sudo dnf install numactl-devel
 
 `./build.sh [--clean | -c] [--hybrid] [--type Release | Debug] [--compiler g++ | clang++]`
 
-```markdown
+```text
 Defaults:
  - Build type: Release
  - Compiler: g++
@@ -570,6 +666,7 @@ Native Visual Studio Solution (`.slnx`) and Project (`.vcxproj`) files are inclu
 * **IRQL Restriction:** Since the synchronization boundary uses push locks (which operate at `<= APC_LEVEL`), the current kernel implementation **can only be used at `IRQL < DISPATCH_LEVEL`** (i.e., `PASSIVE_LEVEL` or `APC_LEVEL`). For non-trivial keys under extreme contention when all shard nodes are simultaneously in-flight, backoff automatically adapts to the current IRQL (an immediate `0`-interval `KeDelayExecutionThread` timeslice yield at `PASSIVE_LEVEL`, `YieldProcessor()` at `APC_LEVEL`; small trivial keys never leave nodes in-flight). It is not safe for use inside DPC routines or hardware interrupt handlers.
 
 ---
+
 ## Conclusion & Future Hardware Extrapolation
 Per Amdahl's Law, standard global-lock LRU implementations (such as `std::unordered_map` + `std::list` + `std::shared_mutex`) are heavily limited by their sequential synchronization overhead, inevitably leading to lock convoys under heavy contention. By 
 utilizing a sharded architecture to isolate synchronization, the Array-Backed table minimizes that sequential fraction, allowing throughput to scale positively with parallel load.
@@ -585,6 +682,7 @@ within L3 SRAM, deferring main-memory latency penalties.
 `Buckets` and `LruNode` cache lines clean in the Shared (S) state within the MESI protocol, allowing multiple cores across different chiplets to cache the same nodes locally without triggering cross-die write-invalidation traffic.
 
 ---
+
 ## License 
 This project is licensed under the Apache License, Version 2.0. 
 
